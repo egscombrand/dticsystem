@@ -39,6 +39,8 @@ export type GoogleDriveSettingsProps = {
   /** OAuth (akun pemilik folder) — diutamakan untuk UPLOAD isi file karena service account tidak punya kuota penyimpanan sendiri. */
   oauthConfigured: boolean;
   oauthConnected: boolean;
+  /** Aplikasi OAuth sudah dipublikasikan (GOOGLE_OAUTH_APP_PUBLISHED=true) — token tidak kedaluwarsa tiap 7 hari. */
+  oauthPublished: boolean;
   oauthAccountEmail: string | null;
   oauthConnectedAt: string | null;
 };
@@ -175,7 +177,7 @@ export function GoogleDriveSettings(props: GoogleDriveSettingsProps) {
       {msg && <Alert kind={msg.kind}>{msg.text}</Alert>}
 
       {(() => {
-        const conn = driveConnectionMode({ configOk: props.configOk, sharedDrive: props.usesSharedDrive, oauthConnected: props.oauthConnected });
+        const conn = driveConnectionMode({ configOk: props.configOk, sharedDrive: props.usesSharedDrive, oauthConnected: props.oauthConnected, oauthPublished: props.oauthPublished });
         return (
           <Card>
             <div className="flex flex-col gap-3 p-5" data-testid="drive-connection-mode" data-mode={conn.mode}>

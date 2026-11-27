@@ -68,6 +68,7 @@ async function GoogleDriveContent() {
       lastMemberSyncSummary={state.lastMemberSyncSummary}
       oauthConfigured={isOAuthConfigured()}
       oauthConnected={oauth.connected}
+      oauthPublished={process.env.GOOGLE_OAUTH_APP_PUBLISHED === "true"}
       oauthAccountEmail={oauth.accountEmail}
       oauthConnectedAt={oauth.connectedAt}
     />

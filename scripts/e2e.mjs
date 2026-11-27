@@ -5977,6 +5977,16 @@ try {
   console.log("\nPengaturan admin Google Drive (dashboard Super Admin)");
   const driveAdminState = async () => (await db`select enabled, last_test_at, last_test_ok, last_test_message from drive_integration_settings where id = 1`)[0];
 
+  await test("Kebijakan Privasi: halaman publik /privasi terbuka tanpa login dan menjelaskan pemakaian Google Drive (Limited Use)", async () => {
+    const r = await pageRaw("/privasi");
+    assert.equal(r.status, 200, "terbuka tanpa login (tautan di layar izin Google)");
+    const html = await r.text();
+    assert.match(html, /Kebijakan Privasi/);
+    assert.match(html, /Google Drive/);
+    assert.match(html, /Limited Use/);
+    assert.match(html, /\/bantuan/, "kontak lewat halaman Bantuan, bukan email pribadi");
+  });
+
   await test("Super Admin dapat membuka halaman pengaturan; tidak membocorkan private key; Manager/Staff dialihkan ke tidak berizin", async () => {
     resetDrive();
     const r = await pageRaw("/dtic/settings/integrations/google-drive", ADMIN);

@@ -189,7 +189,7 @@ export const DRIVE_ADMIN_STATUS_TONE: Record<DriveAdminStatus, StatusTone> = {
  */
 export type DriveConnectionMode = "permanent" | "oauth_expiring" | "service_account_my_drive" | "off";
 
-export function driveConnectionMode(input: { configOk: boolean; sharedDrive: boolean; oauthConnected: boolean }): {
+export function driveConnectionMode(input: { configOk: boolean; sharedDrive: boolean; oauthConnected: boolean; /** GOOGLE_OAUTH_APP_PUBLISHED=true: aplikasi OAuth sudah "In production" di Google Cloud. */ oauthPublished?: boolean }): {
   mode: DriveConnectionMode;
   label: string;
   detail: string;
@@ -198,6 +198,14 @@ export function driveConnectionMode(input: { configOk: boolean; sharedDrive: boo
   if (!input.configOk) return { mode: "off", label: "Belum dikonfigurasi", detail: "Isi kredensial akun layanan dan ID folder di environment.", tone: "neutral" };
   if (input.sharedDrive) {
     return { mode: "permanent", label: "Permanen — tidak kedaluwarsa", detail: "Memakai akun layanan dan Drive bersama. Tidak bergantung pada login siapa pun, jadi tidak putus setiap 7 hari.", tone: "success" };
+  }
+  if (input.oauthConnected && input.oauthPublished) {
+    return {
+      mode: "permanent",
+      label: "Permanen — tidak kedaluwarsa",
+      detail: "Memakai login OAuth dari aplikasi Google Cloud yang sudah dipublikasikan (In production), jadi izinnya tidak dibatalkan setiap 7 hari. Koneksi hanya putus bila izin dicabut di akun Google, tidak dipakai 6 bulan, atau client secret diganti.",
+      tone: "success",
+    };
   }
   if (input.oauthConnected) {
     return {

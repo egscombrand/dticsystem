@@ -13,6 +13,11 @@ describe("jenis koneksi Google Drive", () => {
     expect(m.detail).toMatch(/7 hari/);
   });
 
+  it("OAuth dari aplikasi yang sudah dipublikasikan → permanen", () => {
+    expect(driveConnectionMode({ configOk: true, sharedDrive: false, oauthConnected: true, oauthPublished: true }).mode).toBe("permanent");
+    expect(driveConnectionMode({ configOk: true, sharedDrive: false, oauthConnected: true, oauthPublished: false }).mode).toBe("oauth_expiring");
+  });
+
   it("akun layanan tanpa Drive bersama dan tanpa OAuth → tidak bisa mengunggah isi file", () => {
     expect(driveConnectionMode({ configOk: true, sharedDrive: false, oauthConnected: false }).mode).toBe("service_account_my_drive");
   });
