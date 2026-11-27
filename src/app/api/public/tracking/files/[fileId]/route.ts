@@ -38,7 +38,8 @@ export async function GET(request: Request, ctx: RouteContext<"/api/public/track
     if (!attachment || attachment.order_id !== order.id) throw new NotFoundError("Berkas tidak ditemukan.");
     if (!(await isResultFileDeliveredToRequester(order.id, fileId))) throw new NotFoundError("Berkas tidak ditemukan.");
 
-    const body = attachment.drive_file_id ? await (await driveClient()).downloadFile(attachment.drive_file_id) : attachment.storage_path ? await storage().get(attachment.storage_path) : null;
+    const fromStorage = attachment.storage_path ? await storage().get(attachment.storage_path).catch(() => null) : null;
+    const body = fromStorage ?? (attachment.drive_file_id ? await (await driveClient()).downloadFile(attachment.drive_file_id) : null);
     if (!body) throw new NotFoundError("Berkas tidak ditemukan di penyimpanan.");
 
     const wantsInline = new URL(request.url).searchParams.get("inline") === "1";

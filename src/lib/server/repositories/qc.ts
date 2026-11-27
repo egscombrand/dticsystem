@@ -1,7 +1,7 @@
 import "server-only";
 import type postgres from "postgres";
 import type { Role } from "@/lib/auth/permissions";
-import { checkWorkflowAction, closesWithoutReview, deriveRequesterDecision, handoverProblem, type DeliveryStatus, type HandoverChannel, type QcContext, type QcStatus, type WorkflowEventKind } from "@/lib/qc";
+import { checkWorkflowAction, closesWithoutReview, deriveRequesterDecision, lastDeliveryIsEmpty, handoverProblem, type DeliveryStatus, type HandoverChannel, type QcContext, type QcStatus, type WorkflowEventKind } from "@/lib/qc";
 import { sql } from "@/lib/server/db";
 import { AppError, NotFoundError } from "@/lib/server/errors";
 import { enqueueOrderNotification } from "@/lib/server/repositories/notifications";
@@ -30,11 +30,11 @@ export type WorkflowEvent = {
 /**
  * Waktu pengajuan QC PERTAMA kali untuk order ini (atau null bila belum pernah diajukan sama sekali) —
  * acuan tanggal folder arsip Drive (lihat driveResultFolderPath): folder dibuat berdasarkan kapan hasil
- * pertama kali diserahkan untuk QC, bukan kapan order dibuat.
+ * pertama kali diserahkan (Ajukan QC ATAU dikirim langsung ke pemohon), bukan kapan order dibuat.
  */
 export async function firstQcSubmittedAt(orderId: string): Promise<Date | null> {
   const [r] = await sql()<{ created_at: Date }[]>`
-    select created_at from order_workflow_events where order_id = ${orderId} and kind = 'qc_submitted' order by created_at asc limit 1`;
+    select created_at from order_workflow_events where order_id = ${orderId} and kind in ('qc_submitted', 'delivery_recorded') order by created_at asc limit 1`;
   return r?.created_at ?? null;
 }
 
@@ -141,13 +141,15 @@ export async function applyWorkflowAction(orderId: string, input: WorkflowAction
     // Dibaca DI DALAM transaksi yang sudah mengunci baris order (for update di atas) — permintaan bersamaan
     // untuk order yang sama diserialkan, jadi requesterDecision di sini selalu konsisten dengan peristiwa
     // yang SUDAH benar-benar tersimpan, tidak bisa "balapan" dengan delivery_recorded/feedback_recorded lain.
-    const decisionEvents = await tx<{ kind: WorkflowEventKind; created_at: Date; needs_revision: boolean | null }[]>`
-      select kind, created_at, needs_revision from order_workflow_events
+    const decisionEvents = await tx<{ kind: WorkflowEventKind; created_at: Date; needs_revision: boolean | null; link: string | null; detail: Record<string, unknown> | null }[]>`
+      select kind, created_at, needs_revision, link, detail from order_workflow_events
       where order_id = ${orderId} and kind in ('delivery_recorded', 'feedback_recorded')`;
     const requesterDecision = deriveRequesterDecision(decisionEvents.map((e) => ({ kind: e.kind, at: e.created_at.toISOString(), needsRevision: e.needs_revision })));
-    const ctx: QcContext = { status: o.status, qcStatus: o.qc_status, requesterDecision };
+    const lastDeliveryEmpty = lastDeliveryIsEmpty(decisionEvents.map((e) => ({ kind: e.kind, at: e.created_at.toISOString(), link: e.link, detail: e.detail })));
+    const ctx: QcContext = { status: o.status, qcStatus: o.qc_status, requesterDecision, lastDeliveryEmpty };
+    const hasAttachments = input.action === "record_delivery" ? (input.resultFileIds?.length ?? 0) + (input.resultLinkIds?.length ?? 0) > 0 || !!input.link : undefined;
     let note = input.note ?? null;
-    const check = checkWorkflowAction({ action: input.action, ctx, actor: { role: actor.role, isAssignee, isPublicRequester: actor.isPublicRequester }, note, confirmSent: input.action === "record_delivery" ? input.confirmSent : undefined });
+    const check = checkWorkflowAction({ action: input.action, ctx, actor: { role: actor.role, isAssignee, isPublicRequester: actor.isPublicRequester }, note, confirmSent: input.action === "record_delivery" ? input.confirmSent : undefined, hasAttachments });
     if (!check.ok) throw new AppError(check.message, check.status, check.field ? { [check.field]: check.message } : undefined);
     // Review Center: persetujuan AKHIR hasil (pemohon tidak minta revisi) ditolak selama masih ada Request Revisi
     // yang belum selesai — berlaku untuk SEMUA jalur (Riwayat Request publik, "Catat Masukan Pemohon" internal).
@@ -234,6 +236,15 @@ export async function applyWorkflowAction(orderId: string, input: WorkflowAction
         // status "Menunggu Masukan Pemohon" apa adanya, tidak pernah mengklaim persetujuan QC.
         to = "awaiting_requester"; kind = "delivery_recorded"; notify = true;
         ev = { stage: input.stage ?? null, link: input.link, detail: { afterQc: o.qc_status === "approved", qcStatusAtSend: o.qc_status, sentAt: input.sentAt ?? null, channel: input.channel ?? null, resultFileIds: fileIds, resultLinkIds: linkIds } };
+        // Kerapian Drive: file yang dikirim LANGSUNG ke pemohon ikut dipindah dari draf (02_Proses_Pengerjaan)
+        // ke Hasil Awal / Revisi-NN — aturan penomoran sama dengan Ajukan QC. Hasil yang sudah disetujui QC
+        // sudah dipindah ke Hasil Final saat disetujui, jadi tidak dipindah lagi di sini.
+        if (fileIds.length > 0 && o.qc_status !== "approved") {
+          const [{ c: revisionCount }] = await tx<{ c: number }[]>`
+            select count(*)::int as c from order_workflow_events
+            where order_id = ${orderId} and (kind = 'qc_revision_requested' or (kind = 'feedback_recorded' and needs_revision = true))`;
+          driveMove = revisionCount === 0 ? { fileIds, category: "hasil_awal" } : { fileIds, category: "revisi", revisionNumber: revisionCount };
+        }
         break;
       case "record_feedback":
         // Pemohon minta revisi = setara "request_revision" Manager (Jalur A): "Perlu Revisi", bukan

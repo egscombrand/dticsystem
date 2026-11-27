@@ -7,7 +7,7 @@ import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -35,6 +35,52 @@ const uploadDir = await mkdtemp(path.join(os.tmpdir(), "dtic-e2e-"));
 const pg = await PGlite.create("memory://");
 const pgServer = new PGLiteSocketServer({ db: pg, port: DB_PORT, host: "127.0.0.1", maxConnections: 2, debug: process.env.E2E_PG_DEBUG === "1" });
 await pgServer.start();
+// Kunci per SIKLUS protokol (Parse … Sync). pglite-socket memproses tiap pesan protokol secara eksklusif, tetapi
+// di ANTARA pesan (mis. setelah Parse, sebelum Bind) kueri lain ke instance PGlite yang sama bisa menyela dan
+// menimpa prepared statement tanpa nama milik aplikasi → "bind message supplies N parameters…", hasil kosong palsu
+// ("nomor order tidak ditemukan", "sesi tidak ditemukan"). Kunci ini membuat satu siklus aplikasi dan satu kueri
+// harness tidak pernah saling menyela. Hanya untuk lingkungan uji; aplikasi tidak berubah.
+let pgCycleTail = Promise.resolve();
+const acquirePgCycle = () => {
+  let release;
+  const held = new Promise((r) => (release = r));
+  const prev = pgCycleTail;
+  pgCycleTail = prev.then(() => held);
+  return prev.then(() => release);
+};
+{
+  const queue = pgServer.queryQueue;
+  const originalEnqueue = queue.enqueue.bind(queue);
+  const holding = new Map(); // handlerId → release
+  const CYCLE_START = new Set([0x50, 0x42, 0x44, 0x45, 0x43, 0x48, 0x51]); // P B D E C H Q
+  const CYCLE_END = new Set([0x53, 0x51, 0x58]); // Sync, Query (simple), Terminate
+  queue.enqueue = async (handlerId, message, onData) => {
+    const type = message[0];
+    if (!holding.has(handlerId) && CYCLE_START.has(type)) holding.set(handlerId, await acquirePgCycle());
+    try {
+      return await originalEnqueue(handlerId, message, onData);
+    } finally {
+      if (CYCLE_END.has(type) && holding.has(handlerId)) {
+        const release = holding.get(handlerId);
+        holding.delete(handlerId);
+        release();
+      }
+    }
+  };
+}
+const withPgCycle = async (fn) => {
+  const release = await acquirePgCycle();
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+};
+const lockedPg = {
+  query: (...args) => withPgCycle(() => pg.query(...args)),
+  exec: (...args) => withPgCycle(() => pg.exec(...args)),
+  transaction: (...args) => withPgCycle(() => pg.transaction(...args)),
+};
 const DATABASE_URL = `postgres://postgres@127.0.0.1:${DB_PORT}/postgres`;
 for (const f of (await readdir("supabase/migrations")).filter((x) => x.endsWith(".sql")).sort()) {
   await pg.exec(await readFile(path.join("supabase/migrations", f), "utf8"));
@@ -147,6 +193,7 @@ const drive = {
   files: new Map(),
   uploads: 0, // jumlah panggilan upload sungguhan (bukan yang ditemukan lewat idempotensi)
   shares: [],
+  sessions: new Map(), // sesi unggah resumable: id -> { metadata, mimeType, origin }
 };
 function driveFindFolder(parentId, name) {
   for (const f of drive.folders.values()) if (f.parentId === parentId && f.name === name) return f;
@@ -180,6 +227,36 @@ const driveServer = http.createServer(async (req, res) => {
 
   if (drive.mode === "drop" && url.pathname !== "/token") return req.socket.destroy();
 
+  // ---- Unggah RESUMABLE (file besar langsung dari browser). Meniru perilaku Google: sesi dibuka server dengan
+  // header Origin; browser dari origin itu boleh mengirim isi file (CORS) ke URL sesi.
+  if (url.pathname === "/upload/drive/v3/files" && (url.searchParams.get("uploadType") === "resumable" || url.searchParams.has("upload_id"))) {
+    const sid = url.searchParams.get("upload_id");
+    const sess = sid ? drive.sessions.get(sid) : null;
+    const cors = sess?.origin && req.headers.origin === sess.origin ? { "access-control-allow-origin": sess.origin, "access-control-expose-headers": "location" } : {};
+    if (req.method === "OPTIONS") {
+      res.writeHead(sess ? 200 : 404, { ...cors, "access-control-allow-methods": "PUT, OPTIONS", "access-control-allow-headers": "content-type, content-range", "access-control-max-age": "60" });
+      return res.end();
+    }
+    if (req.method === "POST" && !sid) {
+      if (drive.mode === "500") return sendJson(500, { error: { message: "server tiruan: gagal membuka sesi" } });
+      const metadata = JSON.parse(raw.toString("utf8") || "{}");
+      const id = randomUUID();
+      drive.sessions.set(id, { metadata, mimeType: req.headers["x-upload-content-type"] ?? "application/octet-stream", origin: req.headers.origin ?? null, size: Number(req.headers["x-upload-content-length"] ?? 0) });
+      res.writeHead(200, { location: `http://127.0.0.1:${DRIVE_PORT}/upload/drive/v3/files?uploadType=resumable&upload_id=${id}` });
+      return res.end();
+    }
+    if (req.method === "PUT" && sess) {
+      const fid = `file-${drive.files.size}-${randomUUID().slice(0, 8)}`;
+      const webViewLink = `https://drive.example/file/${fid}`;
+      drive.files.set(fid, { id: fid, name: sess.metadata.name, parentId: sess.metadata.parents?.[0] ?? null, mimeType: sess.mimeType, bytes: raw, appProperties: sess.metadata.appProperties ?? {}, webViewLink });
+      drive.sessions.delete(sid);
+      drive.uploads++;
+      res.writeHead(200, { "content-type": "application/json", ...cors });
+      return res.end(JSON.stringify({ id: fid, name: sess.metadata.name, mimeType: sess.mimeType }));
+    }
+    return sendJson(404, { error: { message: "tiruan: sesi tidak dikenal" } });
+  }
+
   if (req.method === "POST" && url.pathname === "/token") {
     if (drive.mode === "401") return sendJson(401, { error: "invalid_grant" });
     if (drive.mode === "drop") return req.socket.destroy();
@@ -190,6 +267,7 @@ const driveServer = http.createServer(async (req, res) => {
     // sengaja sementara GET metadata file-per-ID tetap normal — mensimulasikan kegagalan SEBAGIAN yang nyata
     // (sebagian langkah gagal, sebagian berhasil dalam SATU percobaan), bukan seluruh Drive down (mode "500").
     if (drive.mode === "partial") return sendJson(500, { error: { message: "server tiruan: pencarian folder gagal sengaja (partial)" } });
+    if (drive.mode === "api401") return sendJson(401, { error: { message: "server tiruan: token akses ditolak (dicabut)" } });
     if (drive.mode === "403") return sendJson(403, { error: { message: "server tiruan: service account tidak memiliki izin pada folder ini" } });
     const q = url.searchParams.get("q") ?? "";
     const parent = /'([^']+)' in parents/.exec(q)?.[1];
@@ -235,6 +313,12 @@ const driveServer = http.createServer(async (req, res) => {
     if (url.searchParams.get("alt") === "media") {
       const file = drive.files.get(id);
       if (!file) return sendJson(404, { error: { message: "Not Found" } });
+      const range = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? "");
+      if (range) {
+        const part = file.bytes.subarray(Number(range[1]), Number(range[2]) + 1);
+        res.writeHead(206, { "content-type": file.mimeType, "content-length": String(part.length) });
+        return res.end(part);
+      }
       res.writeHead(200, { "content-type": file.mimeType, "content-length": String(file.bytes.length) });
       return res.end(file.bytes);
     }
@@ -244,8 +328,13 @@ const driveServer = http.createServer(async (req, res) => {
     const folder = drive.folders.get(id);
     if (folder) return sendJson(200, { id: folder.id, name: folder.name, mimeType: "application/vnd.google-apps.folder" });
     const file = drive.files.get(id);
-    if (file) return sendJson(200, { id: file.id, name: file.name, mimeType: file.mimeType, parents: file.parentId ? [file.parentId] : [], modifiedTime: file.modifiedTime ?? new Date().toISOString(), size: String(file.bytes?.length ?? 0) });
+    if (file) return sendJson(200, { id: file.id, name: file.name, mimeType: file.mimeType, parents: file.parentId ? [file.parentId] : [], modifiedTime: file.modifiedTime ?? new Date().toISOString(), size: String(file.bytes?.length ?? 0), appProperties: file.appProperties ?? {}, webViewLink: file.webViewLink ?? null, trashed: false });
     return sendJson(404, { error: { message: "Not Found" } });
+  }
+  if (req.method === "DELETE" && fileIdMatch) {
+    if (!drive.files.delete(fileIdMatch[1])) return sendJson(404, { error: { message: "Not Found" } });
+    res.writeHead(204);
+    return res.end();
   }
   if (req.method === "PATCH" && fileIdMatch) {
     if (drive.mode === "500") return sendJson(500, { error: { message: "server tiruan: gagal sengaja" } });
@@ -276,6 +365,7 @@ const app = spawn("node_modules/.bin/next", ["start", "-p", String(APP_PORT), "-
     NEXT_DIST_DIR: process.env.NEXT_DIST_DIR ?? ".next-e2e",
     DATABASE_URL,
     DB_POOL_MAX: "1",
+    DRIVE_HEALTH_CHECK: "off", // pemeriksaan koneksi otomatis tidak boleh menimpa hasil "Uji Koneksi" yang sedang diuji
     STORAGE_DRIVER: "local",
     LOCAL_STORAGE_DIR: uploadDir,
     RESULT_UPLOAD_MAX_MB: "1",
@@ -341,7 +431,7 @@ const db = Object.assign(
   async (strings, ...values) => {
     let text = strings[0];
     values.forEach((_, i) => (text += `$${i + 1}${strings[i + 1]}`));
-    return (await pg.query(text, values)).rows;
+    return (await lockedPg.query(text, values)).rows;
   },
   { end: async () => {} },
 );
@@ -491,7 +581,11 @@ async function settleBackgroundWork() {
   await new Promise((r) => setTimeout(r, 250));
 }
 
+// E2E_ONLY="regex" — jalankan hanya tes yang namanya cocok (mis. mengulang tes yang gagal). Kode persiapan di luar
+// test() tetap berjalan; tes yang dilewati tidak dihitung sebagai lulus maupun gagal.
+const ONLY = process.env.E2E_ONLY ? new RegExp(process.env.E2E_ONLY) : null;
 async function test(name, fn) {
+  if (ONLY && !ONLY.test(name)) return;
   try {
     await settleBackgroundWork();
     await fn();
@@ -1253,7 +1347,7 @@ try {
     await loginPage.waitForURL(/\/dtic\/dashboard/, { timeout: 60000 });
     await loginPage.close();
     const pageErrors = [];
-    ctx.on("weberror", (e) => pageErrors.push(e.error().message));
+    ctx.on("weberror", (e) => pageErrors.push(`${e.error().message} @ ${e.page()?.url()?.replace(BASE, "") ?? "?"}`));
     let browserOrder;
     try {
       // Langkah form: kategori dipilih dari kartu; lanjut dengan tombol "Lanjutkan" (validasi per langkah).
@@ -1767,7 +1861,8 @@ try {
         assert.deepEqual(await picNames(browserOrder.id), ["Gilar Dwi Rahayu"], "PIC diganti");
         await p.getByRole("button", { name: "Kelola PIC", exact: true }).click();
         await dlg.waitFor();
-        await p.route("**/assignees", (route) => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Simulasi gangguan server" }) }));
+        // Hanya PERMINTAAN SIMPAN (PUT) yang digagalkan — data panel (GET) tetap normal, supaya kotak centang bisa dipakai.
+        await p.route("**/assignees", (route) => (route.request().method() === "GET" ? route.continue() : route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Simulasi gangguan server" }) })));
         await dlg.getByRole("checkbox", { name: /Fathin Maqbulloh Sawiji/ }).check();
         await dlg.getByLabel(/Alasan perubahan/).fill("Tambah Fathin lagi");
         await dlg.getByRole("button", { name: "Konfirmasi perubahan PIC", exact: true }).click();
@@ -3398,7 +3493,7 @@ try {
   await test("Kelola PIC (kondisi produksi): constraint lama menolak antrean → PIC tetap tersimpan, kegagalan notifikasi dilaporkan & teraudit", async () => {
     const o = await freshPoster("Insiden constraint lama");
     // Tiru produksi: constraint kind_v2 lama masih ada (NOT VALID agar baris lama tidak diperiksa).
-    await pg.query("alter table notification_outbox add constraint notification_outbox_kind_v2_check check (kind in ('order_created','status_changed')) not valid");
+    await lockedPg.query("alter table notification_outbox add constraint notification_outbox_kind_v2_check check (kind in ('order_created','status_changed')) not valid");
     try {
       const r = await internal(`/api/internal/orders/${o.id}/assignees`, "PUT", { memberIds: [fathinId, gilarId2], reason: "Tambah Gilar untuk kolaborasi", expectedMemberIds: [fathinId] }, {}, MGR);
       assert.equal(r.status, 200, await r.clone().text());
@@ -3410,7 +3505,7 @@ try {
       assert.equal(audit.notification, "enqueue_failed", "kegagalan antrean tercatat di audit");
       assert.equal(audit.actorName, managerName, "nama Manager dari session");
     } finally {
-      await pg.query("alter table notification_outbox drop constraint if exists notification_outbox_kind_v2_check");
+      await lockedPg.query("alter table notification_outbox drop constraint if exists notification_outbox_kind_v2_check");
     }
   });
 
@@ -3493,6 +3588,33 @@ try {
     assert.ok((await page(`/dtic/calendar?view=list&date=${todayKeyE2E}`, true)).html.includes("<caption"), "tabel daftar");
   });
 
+  await test("Kalender: Manager/Admin melihat daftar PIC ala WhatsApp (pilih PIC menyaring) + daftar tugas lengkap; Staff tanpa daftar PIC", async () => {
+    const month = todayKeyE2E.slice(0, 7);
+    const from = `${month}-01`;
+    const fromAt = new Date(`${from}T00:00:00+07:00`);
+    const nextMonthStart = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 1) - 7 * 3600_000);
+    const html = (await page(`/dtic/calendar?view=month&date=${from}`, true)).html;
+    assert.ok(html.includes('data-testid="pic-roster"'), "daftar PIC tampil untuk akun yang melihat semua order");
+    assert.ok(html.includes("Cari nama PIC"), "kolom cari nama");
+    assert.ok(html.includes("Semua PIC"), "baris Semua PIC");
+    assert.ok(html.includes("Fathin Maqbulloh Sawiji"), "nama PIC ada di daftar");
+    assert.ok(html.includes('data-testid="task-list"'), "daftar tugas lengkap tampil");
+    // Memilih PIC: hitungan = pekerjaan PIC itu di database; daftar tugas berjudul nama PIC.
+    const [{ n }] = await db`select count(distinct o.id)::int as n from orders o join order_assignments a on a.order_id = o.id
+      where a.member_id = ${fathinId} and o.deadline_at >= ${fromAt} and o.deadline_at < ${nextMonthStart}`;
+    const picked = (await page(`/dtic/calendar?view=month&date=${from}&pic=${fathinId}`, true)).html;
+    assert.equal(calCount(picked), n, "memilih PIC menyaring sesuai database");
+    assert.ok(picked.includes("Tugas Fathin Maqbulloh Sawiji"), "judul daftar tugas memakai nama PIC");
+    assert.ok(/aria-current="true"[^>]*data-testid="pic-roster-item"|data-testid="pic-roster-item"[^>]*aria-current="true"/.test(picked) || picked.includes('aria-current="true"'), "PIC terpilih ditandai");
+    // Staff: tanpa daftar PIC, daftar tugas berjudul "Tugas saya".
+    const staff = await login("staff@dtic.example", "StaffUji2026");
+    const sr = await fetch(`${BASE}/dtic/calendar?view=month&date=${from}`, { headers: { Cookie: staff } });
+    const sh = await sr.text();
+    assert.equal(sr.status, 200);
+    assert.ok(!sh.includes('data-testid="pic-roster"'), "Staff tidak melihat daftar PIC");
+    assert.ok(sh.includes("Tugas saya"), "daftar tugas Staff berjudul 'Tugas saya'");
+  });
+
   await test("Kalender: filter tim, terlambat, dan pencarian sama dengan hitungan database", async () => {
     const [team] = await db`select id from dtic_teams where slug = 'graphic-design'`;
     const month = todayKeyE2E.slice(0, 7);
@@ -3521,7 +3643,10 @@ try {
     // Hitung di sel tabel (HTML juga memuat data RSC yang menyalin nomor yang sama).
     assert.equal(list.split(`<td class="whitespace-nowrap px-4 py-3 font-mono text-xs text-ink-3">${multi.order_number}</td>`).length - 1, 1, "satu baris daftar");
     const week = (await page(`/dtic/calendar?view=week&date=${day}`, true)).html;
-    assert.equal(week.split(`>${multi.order_number}<`).length - 1, 1, "satu kartu minggu");
+    // Daftar tugas (panel kanan) memuat nomor yang sama sekali lagi; kartu minggu dihitung hanya sebelum panel itu.
+    const weekCards = week.split('data-testid="task-list"')[0];
+    assert.equal(weekCards.split(`>${multi.order_number}<`).length - 1, 1, "satu kartu minggu");
+    assert.equal(week.split('data-testid="task-list"')[1].split(`>${multi.order_number}<`).length - 1, 1, "satu entri di daftar tugas");
   });
 
   await test("Kalender: Staff hanya melihat pekerjaan yang ditugaskan kepadanya", async () => {
@@ -3744,8 +3869,9 @@ try {
       for (const gone of ["Hasil yang diharapkan", "Catatan pengerjaan dari pemohon", "Tujuan pekerjaan", "Belum diisi pemohon"]) {
         assert.ok(!body.includes(gone), `bagian '${gone}' sudah tidak muncul`);
       }
-      const firstSection = await staff.p.getByTestId("work-main").locator("section").first().getAttribute("data-testid");
-      assert.equal(firstSection, "brief", "Deskripsi dari Pemohon adalah bagian pertama konten");
+      // Urutan: "Hasil akhir" (yang diminta ↔ yang diserahkan) di paling atas, lalu Deskripsi dari Pemohon.
+      const sectionIds = await staff.p.getByTestId("work-main").locator("section[data-testid]").evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
+      assert.deepEqual(sectionIds.slice(0, 2), ["final-result", "brief"], `Hasil akhir lalu Deskripsi dari Pemohon: ${JSON.stringify(sectionIds)}`);
       const specs = await staff.p.getByTestId("specs").innerText();
       assert.match(specs, /Jenis pekerjaan[\s\S]*Poster/);
       assert.match(specs, /A4/);
@@ -3797,6 +3923,18 @@ try {
       ? await db`select * from order_workflow_events where order_id = ${id} and kind = ${kind} order by created_at, id`
       : await db`select * from order_workflow_events where order_id = ${id} order by created_at, id`;
   const setStatusAs = (id, status, cookie) => internal(`/api/internal/orders/${id}/status`, "POST", { status }, {}, cookie);
+
+  await test("Pengiriman kosong ke pemohon bisa dilengkapi: tanpa file/link tetap 409; dengan link berhasil; setelah berisi terkunci lagi", async () => {
+    const { id } = await qcOrder("Uji lengkapi pengiriman kosong");
+    const STAFFC = await qcStaff();
+    assert.equal((await setStatusAs(id, "in_progress", STAFFC)).status, 200);
+    assert.equal((await workflow(id, { action: "record_delivery", confirmSent: true }, STAFFC)).status, 200, "pengiriman kosong tercatat (API tetap mengizinkan)");
+    assert.equal((await workflow(id, { action: "record_delivery", confirmSent: true }, STAFFC)).status, 409, "mengulang kosong ditolak");
+    const r = await workflow(id, { action: "record_delivery", confirmSent: true, link: "https://drive.example/hasil" }, STAFFC);
+    assert.equal(r.status, 200, await r.clone().text());
+    assert.equal((await events(id, "delivery_recorded")).length, 2, "pengiriman kedua melengkapi yang kosong");
+    assert.equal((await workflow(id, { action: "record_delivery", confirmSent: true, link: "https://drive.example/lagi" }, STAFFC)).status, 409, "setelah berisi, terkunci menunggu keputusan pemohon");
+  });
 
   await test("Ke Manager: tautan wajib; menunggu pemeriksaan; PIC tidak memeriksa sendiri; persetujuan bersamaan tercatat sekali", async () => {
     const { id } = await qcOrder("Judul Uji QC ke Manager");
@@ -3940,6 +4078,19 @@ try {
     return fetch(`${BASE}/api/internal/orders/${id}/results`, { method: "POST", body: fd, headers: { Cookie: cookie, Origin: BASE, "X-DTIC-Request": "1" } });
   };
   const resultRows = async (id) => await db`select id, file_name, kind, uploaded_by, mime_type from order_attachments where order_id = ${id} and kind = 'result' order by created_at`;
+  // File BESAR → langsung ke Google Drive (sesi resumable). Mengembalikan Response dengan bentuk yang sama seperti
+  // uploadResult ({ file }) supaya tes arsip Drive tetap ringkas. Bila pembukaan sesi gagal, respons itu yang dikembalikan.
+  const directStart = (id, body, cookie) => internal(`/api/internal/orders/${id}/results/direct`, "POST", body, {}, cookie);
+  const directComplete = (id, fileId, driveFileId, cookie) => internal(`/api/internal/orders/${id}/results/${fileId}/direct-complete`, "POST", { driveFileId }, {}, cookie);
+  const putToSession = async (sessionUrl, bytes, type = "image/png") => (await fetch(sessionUrl, { method: "PUT", headers: { "Content-Type": type }, body: bytes })).json();
+  const uploadDriveResult = async (id, file, cookie, uploadKey = randomUUID()) => {
+    const start = await directStart(id, { uploadKey, fileName: file.name, size: file.data.length }, cookie);
+    if (!start.ok) return start;
+    const { fileId, sessionUrl } = await start.json();
+    const put = await putToSession(sessionUrl, file.data, file.type ?? "image/png");
+    return directComplete(id, fileId, put.id, cookie);
+  };
+
 
   await test("File hasil: unggah gambar, PDF, PSD; validasi tipe/isi/ukuran di server; retry tanpa file ganda; hak akses", async () => {
     const { id, orderNumber } = await qcOrder("Judul Uji Upload Hasil");
@@ -4545,14 +4696,14 @@ try {
     const { id, orderNumber } = await qcOrder("Judul Uji Drive Sukses");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const r = await uploadResult(id, { name: "hasil-drive.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
+    const r = await uploadDriveResult(id, { name: "hasil-drive.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
     assert.equal(r.status, 201, await r.clone().text());
     const { file } = await r.json();
     assert.equal(file.driveSyncStatus, "synced");
     const row = await driveRow(file.id);
     assert.equal(row.sync_status, "synced");
     assert.ok(row.drive_file_id, "drive_file_id tersimpan");
-    assert.equal(row.storage_path, null, "baris berbasis Drive tidak memakai storage lokal/Supabase");
+    assert.equal(row.storage_path, null, "file besar disimpan HANYA di Google Drive (tanpa salinan sistem)");
     assert.equal(drive.uploads, uploadsBefore + 1, "tepat satu panggilan unggah nyata ke Drive");
     // Folder: DTICSystemNexus/{Nama_PIC}/{Tahun}/{Tanggal DD-MM-YYYY}/{Nama_Pemohon}/{NomorOrder - Judul}/02_Proses_Pengerjaan
     // (unggahan baru = draf, belum dirujuk alur QC apa pun — lihat syncRowToDrive). Subfolder per nomor
@@ -4592,8 +4743,8 @@ try {
     const b = await qcOrder("Judul Uji Folder B"); // requesterName default: "Ani Lestari" juga (PIC & tanggal sama)
     await setStatusAs(a.id, "in_progress", STAFFC);
     await setStatusAs(b.id, "in_progress", STAFFC);
-    const ra = await (await uploadResult(a.id, { name: "a.png", data: PNG_BYTES }, STAFFC)).json();
-    const rb = await (await uploadResult(b.id, { name: "b.png", data: PNG_BYTES }, STAFFC)).json();
+    const ra = await (await uploadDriveResult(a.id, { name: "a.png", data: PNG_BYTES }, STAFFC)).json();
+    const rb = await (await uploadDriveResult(b.id, { name: "b.png", data: PNG_BYTES }, STAFFC)).json();
     const fa = drive.files.get((await driveRow(ra.file.id)).drive_file_id);
     const fb = drive.files.get((await driveRow(rb.file.id)).drive_file_id);
     const categoryA = drive.folders.get(fa.parentId);
@@ -4613,7 +4764,7 @@ try {
     const c = await qcOrder("Judul Uji Folder C");
     await db`update orders set requester_name = 'CV Berkah Mandiri' where id = ${c.id}`;
     await setStatusAs(c.id, "in_progress", STAFFC);
-    const rc = await (await uploadResult(c.id, { name: "c.png", data: PNG_BYTES }, STAFFC)).json();
+    const rc = await (await uploadDriveResult(c.id, { name: "c.png", data: PNG_BYTES }, STAFFC)).json();
     const fc = drive.files.get((await driveRow(rc.file.id)).drive_file_id);
     const orderFolderC = drive.folders.get(drive.folders.get(fc.parentId).parentId);
     assert.notEqual(orderFolderC.parentId, requesterFolderA.id, "pemohon berbeda → folder pemohon berbeda");
@@ -4628,7 +4779,7 @@ try {
     const { id } = await qcOrder("Judul Uji Kategori Drive");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "draf.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "draf.png", data: PNG_BYTES }, STAFFC);
     assert.equal(up.status, 201, await up.clone().text());
     const fileId = (await up.json()).file.id;
     const driveFileId = (await driveRow(fileId)).drive_file_id;
@@ -4665,58 +4816,53 @@ try {
     assert.deepEqual(Buffer.from(await dl.arrayBuffer()), PNG_BYTES, "isi file tidak berubah akibat perpindahan folder");
   });
 
-  await test("Drive: Google menolak (HTTP 500) → sync_status failed, pesan jelas, TIDAK dianggap berhasil; database tidak menyimpan file yang belum tersimpan", async () => {
+  await test("Drive: Google menolak (HTTP 500) → file kecil tetap tersimpan di sistem tanpa menyentuh Drive; unggah langsung file besar gagal dengan pesan jelas, tidak dianggap berhasil", async () => {
     const { id } = await qcOrder("Judul Uji Drive Gagal");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
     drive.mode = "500";
-    const r = await uploadResult(id, { name: "gagal.png", data: PNG_BYTES }, STAFFC);
-    assert.equal(r.status, 503, await r.clone().text());
-    const body = await r.json();
-    assert.match(body.error, /Google Drive/i);
-    assert.doesNotMatch(body.error, /token|AAHtest|private_key|BEGIN PRIVATE/i, "tidak membocorkan rahasia di pesan error");
-    const rows = await resultRows(id);
-    assert.equal(rows.length, 1, "baris tetap ada (berstatus failed), bukan tidak ada sama sekali dan bukan baris ganda");
-    const row = await driveRow(rows[0].id);
-    assert.equal(row.sync_status, "failed");
-    assert.ok(row.sync_error, "alasan kegagalan tercatat");
-    assert.equal(row.drive_file_id, null);
-    resetDrive();
+    try {
+      const uploadsBefore = drive.uploads;
+      const r = await uploadResult(id, { name: "kecil.png", data: PNG_BYTES }, STAFFC);
+      assert.equal(r.status, 201, await r.clone().text());
+      assert.equal((await r.json()).file.driveSyncStatus, null, "file kecil hanya di sistem");
+      assert.equal(drive.uploads, uploadsBefore, "Drive tidak dipanggil untuk file kecil");
+      const big = await uploadDriveResult(id, { name: "besar.png", data: PNG_BYTES }, STAFFC);
+      assert.equal(big.status, 503, await big.clone().text());
+      const body = await big.json();
+      assert.match(body.error, /Google Drive/i);
+      assert.doesNotMatch(body.error, /token|AAHtest|private_key|BEGIN PRIVATE/i, "tidak membocorkan rahasia di pesan error");
+      const failed = (await db`select sync_status, sync_error, drive_file_id, storage_path from order_attachments where order_id = ${id} and file_name = 'besar.png'`)[0];
+      assert.equal(failed.sync_status, "failed", "baris unggah langsung yang gagal ditandai failed");
+      assert.ok(failed.sync_error, "alasan kegagalan tercatat");
+      assert.equal(failed.drive_file_id, null);
+      assert.equal(failed.storage_path, null, "tidak ada isi file → tidak bisa dipakai untuk pengajuan");
+    } finally {
+      resetDrive();
+    }
   });
 
-  await test("Drive: retry dengan upload_key SAMA setelah timeout ambigu TIDAK menggandakan file (dicari dulu via appProperties sebelum unggah)", async () => {
-    const { id } = await qcOrder("Judul Uji Drive Retry Tanpa Duplikasi");
+  await test("Unggah file kecil: retry dengan upload_key SAMA setelah timeout TIDAK menggandakan baris maupun berkas", async () => {
+    const { id } = await qcOrder("Judul Uji Retry Tanpa Duplikasi");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
     const key = randomUUID();
-    resetDrive();
-    const uploadsBefore = drive.uploads;
     const r1 = await uploadResult(id, { name: "retry.png", data: PNG_BYTES }, STAFFC, key);
     assert.equal(r1.status, 201);
     const file1 = (await r1.json()).file;
-    // "retry setelah timeout" disimulasikan: klaim ulang baris yang SAMA secara langsung (lease sudah terbit),
-    // seperti yang akan dilakukan endpoint retry untuk baris yang tersangkut — Drive dicari dulu via
-    // idempotencyKey, menemukan file yang SAMA, dan tidak mengunggah lagi.
-    await db`update order_attachments set sync_locked_at = now() - interval '200 seconds' where id = ${file1.id}`;
     const r2 = await uploadResult(id, { name: "retry.png", data: PNG_BYTES }, STAFFC, key);
     assert.equal(r2.status, 200, "percobaan kedua: duplicate, bukan baris/berkas baru");
-    const file2 = (await r2.json()).file;
-    assert.equal(file2.id, file1.id, "baris yang sama, bukan baris baru");
-    assert.equal(drive.uploads, uploadsBefore + 1, "Drive HANYA menerima satu unggahan sungguhan untuk kunci ini");
+    assert.equal((await r2.json()).file.id, file1.id, "baris yang sama");
     assert.equal((await resultRows(id)).filter((x) => x.file_name === "retry.png").length, 1, "tidak ada baris ganda di database");
   });
 
-  await test("Drive: klaim ganda bersamaan (klik ganda) untuk baris 'pending' yang sama tidak memanggil Drive dua kali", async () => {
-    const { id } = await qcOrder("Judul Uji Drive Klik Ganda");
+  await test("Unggah file kecil: dua permintaan bersamaan (klik ganda) dengan kunci sama → satu baris, satu berkas", async () => {
+    const { id } = await qcOrder("Judul Uji Klik Ganda");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    resetDrive();
-    const uploadsBefore = drive.uploads;
     const key = randomUUID();
-    // Dua permintaan BENAR-BENAR bersamaan dengan upload_key yang sama (simulasi klik ganda sungguhan).
     const [r1, r2] = await Promise.all([uploadResult(id, { name: "ganda.png", data: PNG_BYTES }, STAFFC, key), uploadResult(id, { name: "ganda.png", data: PNG_BYTES }, STAFFC, key)]);
     assert.deepEqual([r1.status, r2.status].sort(), [200, 201], "satu membuat, satu melapor duplikat — tidak ada yang gagal");
-    assert.equal(drive.uploads, uploadsBefore + 1, "Drive hanya menerima satu unggahan sungguhan walau dua permintaan bersamaan");
     assert.equal((await resultRows(id)).filter((x) => x.file_name === "ganda.png").length, 1);
   });
 
@@ -4725,17 +4871,21 @@ try {
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
     drive.mode = "500";
-    // Unggah pertama GAGAL disinkronkan ke Drive → upload melempar 503 (bukan "ok" palsu), tapi baris
-    // order_attachments tetap tersimpan dengan sync_status='failed' untuk dicoba ulang (lihat syncRowToDrive).
-    const initialRes = await uploadResult(id, { name: "coba-lagi.png", data: PNG_BYTES }, STAFFC);
+    // Unggah langsung ke Drive GAGAL saat membuka sesi → baris tercatat 'failed' TANPA isi file.
+    const initialRes = await uploadDriveResult(id, { name: "coba-lagi.png", data: PNG_BYTES }, STAFFC);
     assert.equal(initialRes.status, 503, await initialRes.clone().text());
     const [failedRow] = await resultRows(id);
-    assert.ok(failedRow, "baris tetap tersimpan walau sinkronisasi Drive gagal");
+    assert.ok(failedRow, "baris tetap tercatat untuk dicoba ulang");
     assert.equal((await driveRow(failedRow.id)).sync_status, "failed");
     resetDrive();
+    const retryUrl = `${BASE}/api/internal/orders/${id}/results/${failedRow.id}/retry`;
+    const headers = { Cookie: STAFFC, Origin: BASE, "X-DTIC-Request": "1" };
+    // Tanpa salinan sistem, coba lagi WAJIB memilih file yang sama (pesan jelas, bukan error server).
+    const noFile = await fetch(retryUrl, { method: "POST", headers, body: new FormData() });
+    assert.equal(noFile.status, 422, await noFile.clone().text());
     const fd = new FormData();
     fd.set("file", new Blob([PNG_BYTES], { type: "image/png" }), "coba-lagi.png");
-    const retryRes = await fetch(`${BASE}/api/internal/orders/${id}/results/${failedRow.id}/retry`, { method: "POST", headers: { Cookie: STAFFC, Origin: BASE, "X-DTIC-Request": "1" }, body: fd });
+    const retryRes = await fetch(retryUrl, { method: "POST", headers, body: fd });
     assert.equal(retryRes.status, 201, await retryRes.clone().text());
     const retried = (await retryRes.json()).file;
     assert.equal(retried.id, failedRow.id, "baris yang sama diperbarui, bukan baris baru");
@@ -4753,7 +4903,7 @@ try {
     const { id } = await qcOrder("Judul Uji Drive Akses Ditolak");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const file = (await (await uploadResult(id, { name: "privat.png", data: PNG_BYTES }, STAFFC)).json()).file;
+    const file = (await (await uploadDriveResult(id, { name: "privat.png", data: PNG_BYTES }, STAFFC)).json()).file;
     const other = await login("staff-qc-other@dtic.example", "StaffQcOther2026");
     const denied = await fetch(`${BASE}/api/internal/attachments/${file.id}`, { headers: { Cookie: other } });
     assert.equal(denied.status, 404, "PIC lain yang tidak ditugaskan ditolak, bukan diberi file");
@@ -4772,9 +4922,10 @@ try {
       const STAFFC = await qcStaff();
       await setStatusAs(id, "in_progress", STAFFC);
       drive.mode = "500";
-      // Upload gagal disinkronkan ke Drive → melempar 503 (bukan "ok" palsu); baris tetap tersimpan sebagai 'failed'.
-      assert.equal((await uploadResult(id, { name: "ui-gagal.png", data: PNG_BYTES }, STAFFC)).status, 503);
+      // Unggah langsung (file besar) gagal di Drive → baris 'failed' tanpa isi; file kecil terpisah tersimpan di sistem.
+      assert.equal((await uploadDriveResult(id, { name: "ui-gagal.png", data: PNG_BYTES }, STAFFC)).status, 503);
       const [failed] = await resultRows(id);
+      assert.equal((await uploadResult(id, { name: "kecil-sistem.png", data: PNG_BYTES }, STAFFC)).status, 201);
       resetDrive();
 
       const c = await browser.newContext({ viewport: { width: 1366, height: 900 } });
@@ -4789,25 +4940,22 @@ try {
       const resultsText = await p.getByTestId("results").innerText();
       assert.match(resultsText, /Gagal disinkronkan ke Drive/);
       assert.match(resultsText, /ui-gagal\.png/);
-      assert.equal(await p.getByRole("link", { name: /Unduh ui-gagal\.png/ }).count(), 0, "file yang gagal tidak bisa diunduh (belum tersimpan)");
+      assert.match(resultsText, /Tersimpan di sistem/, "file kecil bertanda tersimpan di sistem");
+      assert.equal(await p.getByRole("link", { name: /Unduh kecil-sistem\.png/ }).count(), 1, "file kecil bisa diunduh dari sistem");
+      assert.equal(await p.getByRole("link", { name: /Unduh ui-gagal\.png/ }).count(), 0, "unggahan Drive yang gagal belum punya isi, jadi tidak bisa diunduh");
+      assert.ok((await p.getByTestId("result-group").count()) >= 1, "file hasil dikelompokkan per PIC");
       const dir = process.env.E2E_SHOT_DIR ?? path.join(os.tmpdir(), "dtic-form-shots");
       await mkdir(dir, { recursive: true });
       await p.screenshot({ path: path.join(dir, "14-drive-gagal.png"), fullPage: true });
 
-      // Coba lagi lewat UI: pilih file lagi, unggah ulang berhasil.
-      // Elemen yang terlihat adalah <label> (bukan role "button"); input file tersembunyinya punya aria-label
-      // deskriptif sendiri ("...mencoba lagi...") yang secara tidak sengaja cocok dengan pencarian substring
-      // "Coba Lagi" milik getByRole — jadi targetkan teks label yang terlihat secara eksak, bukan role.
+      // Coba lagi dari peramban: pilih file yang sama lagi (tidak ada salinan sistem untuk jalur Drive).
       await p.getByText("Coba Lagi", { exact: true }).waitFor();
-      const [chooser] = await Promise.all([p.waitForEvent("filechooser"), p.getByText("Coba Lagi", { exact: true }).click()]);
-      const tmp = path.join(dir, "ui-gagal.png");
-      await writeFile(tmp, PNG_BYTES);
-      await chooser.setFiles(tmp);
+      await p.locator(`#retry-${failed.id}`).setInputFiles({ name: "ui-gagal.png", mimeType: "image/png", buffer: PNG_BYTES });
       await p.getByText("Tersimpan di Google Drive").waitFor();
       await p.waitForTimeout(300);
       await p.screenshot({ path: path.join(dir, "15-drive-berhasil.png"), fullPage: true });
       assert.equal(await p.getByRole("link", { name: /Unduh ui-gagal\.png/ }).count(), 1, "sekarang bisa diunduh");
-      assert.equal((await resultRows(id)).length, 1, "tetap satu baris, bukan baris baru dari retry UI");
+      assert.equal((await resultRows(id)).filter((x) => x.file_name === "ui-gagal.png").length, 1, "tetap satu baris, bukan baris baru dari retry UI");
       assert.equal((await driveRow(failed.id)).sync_status, "synced");
       assert.deepEqual(consoleErrors, [], `tanpa error konsol: ${consoleErrors.join(" | ")}`);
       await c.close();
@@ -4822,6 +4970,87 @@ try {
   // di awal berkas, semuanya pustaka Node murni, tidak ada modul sumber aplikasi).
   const ESCALATION_THRESHOLD = 3;
 
+  // ---- Unggah LANGSUNG ke Google Drive (file besar): sesi resumable dibuka server, isi dikirim browser ke Google.
+
+  await test("Drive langsung (API): sesi dibuka di folder draf, isi dikirim ke Drive, server memverifikasi kunci & format; tanpa salinan sistem", async () => {
+    resetDrive();
+    const { id } = await qcOrder("Judul Uji Drive Langsung");
+    const STAFFC = await qcStaff();
+    await setStatusAs(id, "in_progress", STAFFC);
+    const big = Buffer.concat([PNG_BYTES, Buffer.alloc(1_600_000, 1)]); // > batas unggah sistem E2E (1 MB)
+    let r = await directStart(id, { uploadKey: randomUUID(), fileName: "poster-besar.png", size: big.length }, STAFFC);
+    assert.equal(r.status, 201, await r.clone().text());
+    const { fileId, sessionUrl } = await r.json();
+    assert.match(sessionUrl, /upload_id=/, "URL sesi resumable dikembalikan");
+    const uploaded = await putToSession(sessionUrl, big);
+    assert.ok(uploaded.id, "Drive tiruan menerima isi file");
+    r = await directComplete(id, fileId, uploaded.id, STAFFC);
+    assert.equal(r.status, 201, await r.clone().text());
+    assert.equal((await r.json()).file.driveSyncStatus, "synced");
+    const row = await driveRow(fileId);
+    assert.equal(row.sync_status, "synced");
+    assert.equal(row.drive_file_id, uploaded.id);
+    assert.equal(row.storage_path, null, "jalur langsung tidak menyimpan salinan sistem");
+    assert.equal(drive.folders.get(drive.files.get(uploaded.id).parentId).name, "02_Proses_Pengerjaan", "masuk folder draf pekerjaan");
+    const dl = await fetch(`${BASE}/api/internal/attachments/${fileId}`, { headers: { Cookie: STAFFC } });
+    assert.equal(dl.status, 200, "unduh dari Drive lewat endpoint berautentikasi");
+    assert.equal(Buffer.from(await dl.arrayBuffer()).length, big.length);
+
+    // Format palsu: nama .pdf tetapi isi PNG → ditolak, file dihapus dari Drive dan dari daftar.
+    r = await directStart(id, { uploadKey: randomUUID(), fileName: "palsu.pdf", size: PNG_BYTES.length }, STAFFC);
+    const fake = await r.json();
+    const fakeUp = await putToSession(fake.sessionUrl, PNG_BYTES, "application/pdf");
+    r = await directComplete(id, fake.fileId, fakeUp.id, STAFFC);
+    assert.equal(r.status, 422, "isi tidak sesuai format ditolak");
+    assert.equal(drive.files.has(fakeUp.id), false, "file yang ditolak dihapus dari Drive");
+    assert.equal((await db`select count(*)::int as n from order_attachments where id = ${fake.fileId}`)[0].n, 0, "baris ditolak dihapus");
+
+    // Mengklaim file Drive milik unggahan LAIN (kunci berbeda) ditolak.
+    r = await directStart(id, { uploadKey: randomUUID(), fileName: "klaim.png", size: 10 }, STAFFC);
+    const other = await r.json();
+    assert.equal((await directComplete(id, other.fileId, uploaded.id, STAFFC)).status, 422, "kunci unggah harus cocok");
+
+    // Staff yang bukan PIC order ini ditolak.
+    const outsider = await login("staff-qc-other@dtic.example", "StaffQcOther2026");
+    assert.equal((await directStart(id, { uploadKey: randomUUID(), fileName: "x.png", size: 10 }, outsider)).status, 404);
+  });
+
+  await test("Drive langsung (browser): file di atas batas sistem otomatis diunggah langsung ke Google Drive dengan progres; tanpa error konsol", async () => {
+    const chromePath = process.env.CHROME_PATH ?? "/usr/bin/google-chrome";
+    const { chromium } = await import("playwright-core");
+    const browser = await chromium.launch({ executablePath: chromePath, headless: true });
+    try {
+      resetDrive();
+      const { id } = await qcOrder("Judul Uji Drive Langsung Browser");
+      const STAFFC = await qcStaff();
+      await setStatusAs(id, "in_progress", STAFFC);
+      const c = await browser.newContext({ viewport: { width: 1366, height: 900 } });
+      const [name, value] = STAFFC.split("=");
+      await c.addCookies([{ name, value, url: BASE }]);
+      const p = await c.newPage();
+      const errors = [];
+      p.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+      p.on("pageerror", (e) => errors.push(e.message));
+      p.on("response", (r) => { if (r.status() >= 500) errors.push(`HTTP ${r.status()} ${r.request().method()} ${r.url().replace(BASE, "")}`); });
+      await p.goto(`${BASE}/dtic/orders/${id}`);
+      await p.getByTestId("next-step").getByRole("button", { name: "Ajukan QC" }).click();
+      const dlg = p.getByRole("dialog", { name: "Pilih Tujuan Penyerahan Hasil" });
+      await dlg.getByText("Langsung ke Pemohon", { exact: true }).click();
+      await dlg.getByText("Unggah file baru", { exact: true }).click();
+      assert.match(await dlg.getByTestId("result-uploader").innerText(), /langsung ke Google Drive/, "batas & jalur unggah langsung dijelaskan");
+      await dlg.getByLabel("Unggah file hasil").setInputFiles({ name: "poster-besar.png", mimeType: "image/png", buffer: Buffer.concat([PNG_BYTES, Buffer.alloc(1_600_000, 1)]) });
+      await dlg.getByText("Tersimpan di Google Drive").waitFor({ timeout: 30_000 });
+      const [row] = await db`select sync_status, storage_path, drive_file_id from order_attachments where order_id = ${id} and kind = 'result'`;
+      assert.equal(row.sync_status, "synced");
+      assert.equal(row.storage_path, null);
+      assert.ok(row.drive_file_id);
+      assert.deepEqual(errors, [], `tanpa error konsol: ${errors.join(" | ")}`);
+      await c.close();
+    } finally {
+      await browser.close();
+    }
+  });
+
   await test("Rekonsiliasi: tanggal folder arsip = pengajuan QC PERTAMA (bukan tanggal order dibuat); subfolder per order pada draf & hasil", async () => {
     resetDrive();
     const { id } = await qcOrder("Judul Uji Tanggal Arsip");
@@ -4830,7 +5059,7 @@ try {
     // orders.created_at, folder tahun/tanggal akan memakai tahun lama ini, bukan tahun pengajuan QC.
     await db`update orders set created_at = '2020-01-01T00:00:00Z' where id = ${id}`;
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "draf.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "draf.png", data: PNG_BYTES }, STAFFC);
     assert.equal(up.status, 201, await up.clone().text());
     const driveFileId = (await driveRow((await up.json()).file.id)).drive_file_id;
     // file -> kategori -> order -> pemohon -> tanggal -> tahun: lima langkah ke atas dari folder yang
@@ -4845,7 +5074,7 @@ try {
     assert.equal(yearOf(), String(new Date().getFullYear()), "folder draf memakai tahun unggah (belum pernah diajukan QC)");
   });
 
-  await test("Eskalasi arsip: gagal rekonsiliasi ke-N (ambang) → satu peringatan ke grup Telegram global; tidak berulang; sukses mengatur ulang hitungan", async () => {
+  await test("Eskalasi arsip: gagal rekonsiliasi ke-N (ambang) → ditandai di sistem, TIDAK ada pesan galat ke Telegram; sukses mengatur ulang hitungan", async () => {
     // Hitungan gagal SEBELUMNYA diseed langsung (bukan diulang 500x via Drive sungguhan) semata untuk
     // menghemat waktu uji — setiap panggilan gagal ke Drive tiruan di-retry 3x dengan jeda membesar
     // (lihat withRetry di client.ts), jadi dua kali lebih dari yang perlu di sini akan memperlambat seluruh
@@ -4856,7 +5085,7 @@ try {
     const { id, orderNumber } = await qcOrder("Judul Uji Eskalasi Arsip");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "untuk-eskalasi.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "untuk-eskalasi.png", data: PNG_BYTES }, STAFFC);
     assert.equal(up.status, 201, await up.clone().text());
     await db`insert into order_drive_sync (order_id, consecutive_fail_count) values (${id}, ${ESCALATION_THRESHOLD - 1})`;
 
@@ -4866,13 +5095,12 @@ try {
     assert.equal(r.status, 200, await r.clone().text());
     const rowAtThreshold = (await db`select consecutive_fail_count, escalated_at from order_drive_sync where order_id = ${id}`)[0];
     assert.equal(rowAtThreshold.consecutive_fail_count, ESCALATION_THRESHOLD, "hitungan mencapai ambang");
-    const escalated = tg.calls.slice(before).filter((c) => c.body.text.includes(orderNumber) && c.body.text.includes("Arsip Google Drive bermasalah"));
-    assert.equal(escalated.length, 1, "tepat satu peringatan terkirim ke grup global saat mencapai ambang");
-    assert.ok(rowAtThreshold.escalated_at, "waktu eskalasi tercatat");
+    assert.equal(tg.calls.slice(before).filter((c) => c.body.text.includes("Arsip Google Drive bermasalah")).length, 0, "pesan galat arsip TIDAK dikirim ke Telegram");
+    assert.ok(rowAtThreshold.escalated_at, "ambang tercatat di sistem (terlihat Super Admin di halaman detail)");
 
     r = await forceDriveSync(id, ADMIN); // masih gagal (ke-N+1), sudah pernah eskalasi untuk rangkaian ini
     assert.equal(r.status, 200, await r.clone().text());
-    assert.equal(tg.calls.slice(before).filter((c) => c.body.text.includes(orderNumber)).length, 1, "tidak mengirim peringatan berulang untuk rangkaian kegagalan yang sama");
+    assert.equal(tg.calls.slice(before).filter((c) => c.body.text.includes(orderNumber)).length, 0, "tetap tidak ada pesan ke Telegram");
 
     resetDrive(); // Drive kembali normal → sinkronisasi berikutnya sukses
     r = await forceDriveSync(id, ADMIN);
@@ -4886,12 +5114,35 @@ try {
 
   const reconcileLog = (orderId) => db`select status, message, error_detail, triggered_by from order_drive_reconcile_log where order_id = ${orderId} order by attempted_at desc`;
 
+  await test("Koneksi Google Drive bermasalah (token ditolak) → tidak dihitung sebagai kegagalan arsip pekerjaan, tanpa eskalasi dan tanpa pesan Telegram", async () => {
+    resetDrive();
+    const { id } = await qcOrder("Judul Uji Token Drive Ditolak");
+    const STAFFC = await qcStaff();
+    await setStatusAs(id, "in_progress", STAFFC);
+    assert.equal((await uploadDriveResult(id, { name: "token.png", data: PNG_BYTES }, STAFFC)).status, 201);
+    await db`insert into order_drive_sync (order_id, consecutive_fail_count) values (${id}, ${ESCALATION_THRESHOLD - 1}) on conflict (order_id) do update set consecutive_fail_count = excluded.consecutive_fail_count, escalated_at = null`;
+    const before = tg.calls.length;
+    drive.mode = "api401"; // Google menolak token akses (dicabut/kedaluwarsa) → galat autentikasi = masalah integrasi
+    try {
+      const r = await forceDriveSync(id, ADMIN);
+      assert.equal(r.status, 200, await r.clone().text());
+      const row = (await db`select consecutive_fail_count, escalated_at, last_sync_message from order_drive_sync where order_id = ${id}`)[0];
+      console.log(`[BUKTI TOKEN] ${JSON.stringify(row)}`);
+      assert.match(row.last_sync_message ?? "", /dihubungkan ulang/, "pesan jelas: koneksi perlu dihubungkan ulang");
+      assert.equal(row.consecutive_fail_count, ESCALATION_THRESHOLD - 1, "galat koneksi tidak menambah hitungan kegagalan pekerjaan");
+      assert.equal(row.escalated_at, null, "tidak ada eskalasi untuk masalah koneksi");
+      assert.equal(tg.calls.slice(before).length, 0, "tidak ada pesan apa pun ke Telegram");
+    } finally {
+      resetDrive();
+    }
+  });
+
   await test("Rekonsiliasi arsip Drive: folder & file tersedia/sesuai → sukses, tidak ada anomali, riwayat percobaan tercatat", async () => {
     resetDrive();
     const { id } = await qcOrder("Judul Uji Rekonsiliasi Sukses");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "oke.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "oke.png", data: PNG_BYTES }, STAFFC);
     const fileId = (await up.json()).file.id;
 
     const r = await forceDriveSync(id, ADMIN);
@@ -4912,7 +5163,7 @@ try {
     const { id } = await qcOrder("Judul Uji Rekonsiliasi File Hilang");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "akan-dihapus.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "akan-dihapus.png", data: PNG_BYTES }, STAFFC);
     const fileId = (await up.json()).file.id;
     const driveFileId = (await driveRow(fileId)).drive_file_id;
     drive.files.delete(driveFileId); // file dihapus langsung di Drive (bukan lewat DTIC Nexus)
@@ -4936,7 +5187,7 @@ try {
     const { id } = await qcOrder("Judul Uji Rekonsiliasi Folder Hilang");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "folder-berubah.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "folder-berubah.png", data: PNG_BYTES }, STAFFC);
     const fileId = (await up.json()).file.id;
     const folderId = (await driveRow(fileId)).drive_folder_id;
     // Folder sungguhan tidak dihapus/diganti isinya — hanya namanya berubah di sisi Drive (mis. diganti manual
@@ -4960,7 +5211,7 @@ try {
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
     resetDrive();
-    const up = await uploadResult(id, { name: "sebelum-ditolak.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "sebelum-ditolak.png", data: PNG_BYTES }, STAFFC);
     assert.equal(up.status, 201, await up.clone().text());
 
     // "403" (bukan "401"/token) sengaja dipakai: token akses sudah di-cache sejak pengujian lain sebelumnya
@@ -4986,7 +5237,7 @@ try {
     const { id } = await qcOrder("Judul Uji Rekonsiliasi Sebagian Gagal");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "sebagian.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "sebagian.png", data: PNG_BYTES }, STAFFC);
     const fileId = (await up.json()).file.id;
 
     drive.mode = "partial";
@@ -5008,7 +5259,7 @@ try {
     const { id } = await qcOrder("Judul Uji Rekonsiliasi Pulih & Berulang");
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up = await uploadResult(id, { name: "pulih.png", data: PNG_BYTES }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "pulih.png", data: PNG_BYTES }, STAFFC);
     const fileId = (await up.json()).file.id;
 
     drive.mode = "403";
@@ -5044,7 +5295,7 @@ try {
     const STAFFC = await qcStaff();
     const MGRC = await qcManager();
     await setStatusAs(id, "in_progress", STAFFC);
-    await uploadResult(id, { name: "tampil.png", data: PNG_BYTES }, STAFFC);
+    await uploadDriveResult(id, { name: "tampil.png", data: PNG_BYTES }, STAFFC);
 
     drive.mode = "403";
     await forceDriveSync(id, ADMIN);
@@ -5089,9 +5340,9 @@ try {
     const STAFFC = await qcStaff();
     const MGRC = await qcManager();
     await setStatusAs(id, "in_progress", STAFFC);
-    const up1 = await uploadResult(id, { name: "akan-hilang.png", data: PNG_BYTES }, STAFFC);
+    const up1 = await uploadDriveResult(id, { name: "akan-hilang.png", data: PNG_BYTES }, STAFFC);
     const missingFileId = (await up1.json()).file.id;
-    const up2 = await uploadResult(id, { name: "tetap-ada.png", data: PNG_BYTES }, STAFFC);
+    const up2 = await uploadDriveResult(id, { name: "tetap-ada.png", data: PNG_BYTES }, STAFFC);
     const okFileId = (await up2.json()).file.id;
     const driveFileId = (await driveRow(missingFileId)).drive_file_id;
     drive.files.delete(driveFileId); // file pertama hilang dari Drive, di luar kendali PIC
@@ -5185,8 +5436,8 @@ try {
     const { id } = await qcOrder("Judul Uji Data Lama QC");
     await db`update orders set status = 'pending_confirmation', qc_status = 'none' where id = ${id}`;
     const sqlText = await readFile(path.join("supabase/migrations", "20261017000000_qc_workflow.sql"), "utf8");
-    await pg.exec(sqlText);
-    await pg.exec(sqlText);
+    await lockedPg.exec(sqlText);
+    await lockedPg.exec(sqlText);
     assert.deepEqual(await qcRow(id), { status: "pending_confirmation", qc_status: "pending" });
     assert.equal((await workflow(id, { action: "approve_qc" }, MGR)).status, 200, "Manager dapat memutuskan data lama");
   });
@@ -5275,12 +5526,18 @@ try {
         { name: "hasil-browser.png", mimeType: "image/png", buffer: REAL_PNG },
         { name: "hasil-browser.pdf", mimeType: "application/pdf", buffer: PDF },
       ]);
-      await dlg.getByText("Tersimpan di Google Drive").nth(1).waitFor();
+      // File kecil disimpan di sistem (Supabase), tidak ke Drive — keduanya selesai terunggah sebagai draf.
+      await dlg.getByText(/Terunggah \(draf\)/).nth(1).waitFor();
       assert.equal(await dlg.getByRole("list", { name: "File hasil yang diunggah" }).getByRole("listitem").count(), 2, "beberapa file sekaligus");
       await pic.p.waitForTimeout(300);
       await pic.p.screenshot({ path: path.join(dir, "9-dialog-tujuan-manager.png") });
       await dlg.getByRole("button", { name: "Ajukan QC", exact: true }).click();
       await pic.p.getByTestId("qc-status").filter({ hasText: "Menunggu Pemeriksaan Manager" }).waitFor();
+      // Hasil akhir: yang diminta ↔ yang diserahkan terdokumentasi di atas detail pekerjaan.
+      const finalBox = pic.p.getByTestId("final-result");
+      await finalBox.getByText("hasil-browser.png").waitFor();
+      assert.match(await finalBox.innerText(), /Versi 1[\s\S]*diajukan ke Manager/, "versi & tujuan penyerahan tercatat");
+      assert.match(await finalBox.innerText(), /Menunggu pemeriksaan Manager/);
       assert.match(await pic.p.getByTestId("results").innerText(), /hasil-browser\.png[\s\S]*Diajukan untuk QC/, "Hasil pekerjaan menampilkan file & statusnya");
       assert.equal(await pic.p.getByRole("button", { name: "Tarik Pengajuan QC" }).count(), 1);
       assert.equal(await pic.p.getByRole("button", { name: "Ajukan QC" }).count(), 0, "Ajukan QC tidak tampil lagi setelah berhasil diajukan");
@@ -5326,6 +5583,16 @@ try {
       await pic2.p.setViewportSize({ width: 1366, height: 900 });
       await pic2.p.waitForTimeout(300);
       await pic2.p.screenshot({ path: path.join(dir, "10-dialog-langsung-pemohon.png") });
+      // Tanpa file/link, tombol kirim terkunci sampai PIC mengonfirmasi eksplisit "Kirim tanpa file hasil".
+      // (Dialog memilih file/link pengajuan sebelumnya secara otomatis — kosongkan dulu supaya kasusnya benar-benar "tanpa file".)
+      await dlg2.getByText("Tidak melampirkan file", { exact: true }).click();
+      const linkBoxes = dlg2.getByTestId("attachments").getByRole("checkbox", { checked: true });
+      while ((await linkBoxes.count()) > 0) await linkBoxes.first().uncheck();
+      await dlg2.getByTestId("attachments-summary").filter({ hasText: "Tidak ada file atau link" }).waitFor();
+      assert.equal(await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).isDisabled(), true, "kirim kosong terkunci");
+      assert.match(await dlg2.getByTestId("handover-missing").innerText(), /tanpa file hasil/, "footer menjelaskan");
+      await dlg2.getByTestId("send-without-files").getByRole("checkbox").check();
+      assert.equal(await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).isDisabled(), false, "setelah konfirmasi eksplisit boleh kirim");
       await pic2.p.evaluate(() => { window.__waOpened = []; window.open = (u) => { window.__waOpened.push(String(u)); return null; }; });
       await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).click();
       const waOpened = await pic2.p.evaluate(() => window.__waOpened);
@@ -5342,11 +5609,17 @@ try {
       await done.waitFor();
       await done.getByText(/Pemohon belum tercatat menyetujui/).waitFor();
       // Checklist konfirmasi penutupan — SEMUA harus dicentang sebelum tombol konfirmasi aktif.
+      await done.getByLabel("Centang semua").check();
+      const checklist = done.getByRole("group", { name: /Pastikan sebelum menutup pekerjaan ini/ });
+      assert.equal(await checklist.getByRole("checkbox", { checked: true }).count(), 6, "Centang semua mencentang seluruh butir (+ kotak 'semua')");
+      await done.getByLabel("Centang semua").uncheck();
+      assert.equal(await checklist.getByRole("checkbox", { checked: true }).count(), 0, "Hapus centang semua mengosongkan seluruh butir");
       const closureBoxes = done.getByRole("checkbox");
       const closureCount = await closureBoxes.count();
       assert.ok(closureCount >= 5, "checklist penutupan tampil (minimal 5 butir)");
       for (let i = 0; i < closureCount; i++) await closureBoxes.nth(i).check();
       assert.equal(await done.getByRole("button", { name: "Ya, Selesaikan" }).isDisabled(), true, "belum bisa dikonfirmasi tanpa keterangan kesepakatan");
+      assert.match(await done.getByTestId("complete-missing").innerText(), /catatan penyelesaian/, "footer menjelaskan apa yang kurang");
       await done.getByLabel("Catatan penyelesaian").fill("Pemohon sudah dikonfirmasi lewat telepon, hasil disetujui secara lisan");
       await pic2.p.screenshot({ path: path.join(dir, "11-dialog-selesaikan.png") });
       await done.getByRole("button", { name: "Ya, Selesaikan" }).click();
@@ -5385,6 +5658,8 @@ try {
         const p = await c.newPage();
         p.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
         p.on("pageerror", (e) => consoleErrors.push(e.message));
+        // Catat URL setiap respons 5xx agar penyebab "Failed to load resource: 500" terlihat di log.
+        p.on("response", (r) => { if (r.status() >= 500) consoleErrors.push(`HTTP ${r.status()} ${r.request().method()} ${r.url().replace(BASE, "")}`); });
         await p.goto(`${BASE}/dtic/orders/${id}`);
         await p.getByTestId("next-step").waitFor();
         return { c, p };
@@ -5708,6 +5983,9 @@ try {
     assert.equal(r.status, 200);
     const html = await r.text();
     assert.match(html, /Integrasi Google Drive/);
+    // Daya tahan koneksi tampil jelas: lingkungan uji tanpa Drive bersama & tanpa OAuth → akun layanan My Drive (bukan "permanen").
+    assert.match(html, /Daya tahan koneksi Google Drive/);
+    assert.match(html, /data-mode="service_account_my_drive"/, "jenis koneksi dihitung dari konfigurasi nyata");
     assert.ok(!html.includes(DRIVE_FAKE_KEY), "nilai private key asli tidak pernah muncul di HTML");
     assert.ok(!/BEGIN PRIVATE KEY/.test(html), "penanda private key tidak pernah muncul di HTML");
     for (const [cookie, label] of [[await qcManager(), "Manager"], [await qcStaff(), "Staff"]]) {
@@ -5762,7 +6040,7 @@ try {
     assert.equal((await driveAdminState()).last_test_ok, false);
   });
 
-  await test("Uji Koneksi berhasil lalu Aktifkan → integrasi aktif; upload PIC berikutnya memakai Drive", async () => {
+  await test("Uji Koneksi berhasil lalu Aktifkan → integrasi aktif; file besar memakai Drive, file kecil tetap di sistem", async () => {
     const r = await internal("/api/internal/integrations/drive/test", "POST", undefined, {}, ADMIN);
     assert.equal(r.status, 200);
     const body = await r.json();
@@ -5778,21 +6056,24 @@ try {
     const STAFFC = await qcStaff();
     await setStatusAs(id, "in_progress", STAFFC);
     const uploadsBefore = drive.uploads;
-    const up = await uploadResult(id, { name: "setelah-aktivasi.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
+    const up = await uploadDriveResult(id, { name: "setelah-aktivasi.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
     assert.equal(up.status, 201, await up.clone().text());
     const file = (await up.json()).file;
-    assert.equal(file.driveSyncStatus, "synced", "integrasi aktif → upload baru memakai Drive");
+    assert.equal(file.driveSyncStatus, "synced", "integrasi aktif → unggah langsung (file besar) memakai Drive");
     assert.equal(drive.uploads, uploadsBefore + 1);
+    const small = (await (await uploadResult(id, { name: "kecil.png", data: PNG_BYTES, type: "image/png" }, STAFFC)).json()).file;
+    assert.equal(small.driveSyncStatus, null, "file kecil tetap disimpan di sistem saja, walau Drive aktif");
+    assert.equal(drive.uploads, uploadsBefore + 1, "file kecil tidak dikirim ke Drive");
 
     const [row] = await db`select status from orders where id = ${id}`;
     assert.equal(row.status, "in_progress", "mengaktifkan integrasi tidak mengubah status order/QC");
   });
 
-  await test("Nonaktifkan: upload baru kembali ke storage lokal; file lama di Drive tetap bisa diunduh; tidak mengubah status order", async () => {
+  await test("Nonaktifkan: unggah langsung ke Drive ditolak (pakai Link hasil); file lama di Drive tetap bisa diunduh; tidak mengubah status order", async () => {
     const { id: oldOrderId } = await qcOrder("Judul Uji Sebelum Nonaktif Drive Admin");
     const STAFFC1 = await qcStaff();
     await setStatusAs(oldOrderId, "in_progress", STAFFC1);
-    const oldUpload = await uploadResult(oldOrderId, { name: "sebelum-nonaktif.png", data: PNG_BYTES, type: "image/png" }, STAFFC1);
+    const oldUpload = await uploadDriveResult(oldOrderId, { name: "sebelum-nonaktif.png", data: PNG_BYTES, type: "image/png" }, STAFFC1);
     assert.equal(oldUpload.status, 201);
     const oldFile = (await oldUpload.json()).file;
     assert.equal(oldFile.driveSyncStatus, "synced");
@@ -5811,7 +6092,8 @@ try {
     const newUpload = await uploadResult(newOrderId, { name: "setelah-nonaktif.png", data: PNG_BYTES, type: "image/png" }, STAFFC2);
     assert.equal(newUpload.status, 201, await newUpload.clone().text());
     const newFile = (await newUpload.json()).file;
-    assert.equal(newFile.driveSyncStatus, null, "nonaktif → upload baru TIDAK memakai Drive");
+    assert.equal(newFile.driveSyncStatus, null, "nonaktif → file kecil tetap tersimpan di sistem");
+    assert.equal((await directStart(newOrderId, { uploadKey: randomUUID(), fileName: "besar.png", size: 2_000_000 }, STAFFC2)).status, 409, "nonaktif → unggah langsung file besar ke Drive ditolak dengan pesan jelas");
     assert.equal(drive.uploads, uploadsBefore, "tidak ada panggilan Drive baru setelah dinonaktifkan");
 
     const [row] = await db`select status from orders where id = ${newOrderId}`;
@@ -6008,10 +6290,16 @@ try {
     assert.ok(assigned.some((a) => a.member_id === picAMemberId), `PIC A (${picAMemberId}) benar-benar tersimpan sebagai assignee: ${JSON.stringify(assigned)}`);
     assert.ok(assigned.some((a) => a.member_id === picBMemberId), `PIC B (${picBMemberId}) benar-benar tersimpan sebagai assignee: ${JSON.stringify(assigned)}`);
 
+    // Teks halaman not-found ikut terserialisasi di payload RSC (<script>) walau TIDAK dirender — jadi periksa
+    // HTML yang terlihat saja (tanpa <script>) dan wajibkan penanda positif: judul pekerjaan benar-benar tampil.
+    const visibleHtml = (html) => html.replace(/<script[\s\S]*?<\/script>/g, "");
     const detailA = await (await pageRaw(`/dtic/orders/${orderId}`, cookieA)).text();
-    assert.doesNotMatch(detailA, /Pekerjaan tidak ditemukan/, "PIC A (ditugaskan) dapat membuka detail");
     const detailB = await (await pageRaw(`/dtic/orders/${orderId}`, cookieB)).text();
-    assert.doesNotMatch(detailB, /Pekerjaan tidak ditemukan/, "PIC B (ditugaskan) dapat membuka detail");
+    console.log(`[BUKTI MULTI-PIC] ${JSON.stringify({ frasaNotFoundDiHtmlMentahA: /Pekerjaan tidak ditemukan/.test(detailA), frasaNotFoundTerlihatA: /Pekerjaan tidak ditemukan/.test(visibleHtml(detailA)), judulTerlihatA: visibleHtml(detailA).includes("Uji Akses Multi PIC"), judulTerlihatB: visibleHtml(detailB).includes("Uji Akses Multi PIC") })}`);
+    assert.doesNotMatch(visibleHtml(detailA), /Pekerjaan tidak ditemukan/, "PIC A (ditugaskan) dapat membuka detail");
+    assert.ok(visibleHtml(detailA).includes("Uji Akses Multi PIC"), "PIC A melihat judul pekerjaan");
+    assert.doesNotMatch(visibleHtml(detailB), /Pekerjaan tidak ditemukan/, "PIC B (ditugaskan) dapat membuka detail");
+    assert.ok(visibleHtml(detailB).includes("Uji Akses Multi PIC"), "PIC B melihat judul pekerjaan");
     const htmlA = await (await pageRaw("/dtic/orders", cookieA)).text();
     const htmlB = await (await pageRaw("/dtic/orders", cookieB)).text();
     assert.ok(htmlA.includes(orderNumber), "order tampil di daftar PIC A");
@@ -6022,7 +6310,12 @@ try {
     // dalam stream) — tanda "tidak ditemukan" sungguhan ada di isi body, bukan status HTTP (lihat tes lain
     // di atas memakai pola yang sama, mis. "detail order id tidak dikenal").
     const deniedDetail = await (await pageRaw(`/dtic/orders/${orderId}`, notAssignedCookie)).text();
-    assert.match(deniedDetail, /Pekerjaan tidak ditemukan/, "PIC yang tidak ditugaskan ditolak (tidak mengungkap keberadaan order)");
+    // Halaman 404 di-stream lewat payload RSC (bisa tidak ada di HTML "terlihat"), jadi bukti penolakan yang kuat:
+    // judul & nomor pekerjaan TIDAK ADA SAMA SEKALI di HTML mentah (tidak bocor), sedangkan halaman 404 ada.
+    console.log(`[BUKTI MULTI-PIC DITOLAK] ${JSON.stringify({ frasaNotFound: /Pekerjaan tidak ditemukan/.test(deniedDetail), judulDiHtml: deniedDetail.includes("Uji Akses Multi PIC"), nomorDiHtml: deniedDetail.includes(orderNumber) })}`);
+    assert.match(deniedDetail, /Pekerjaan tidak ditemukan/, "PIC yang tidak ditugaskan mendapat halaman tidak ditemukan");
+    assert.ok(!deniedDetail.includes("Uji Akses Multi PIC"), "judul pekerjaan tidak bocor ke PIC yang tidak ditugaskan");
+    assert.ok(!deniedDetail.includes(orderNumber), "nomor pekerjaan tidak bocor ke PIC yang tidak ditugaskan");
     const deniedList = await (await pageRaw("/dtic/orders", notAssignedCookie)).text();
     assert.ok(!deniedList.includes(orderNumber), "order tidak muncul di daftar PIC yang tidak ditugaskan");
     // Manipulasi URL/parameter tidak memberi akses: filter PIC Nuri eksplisit tetap tidak memunculkannya
@@ -6185,7 +6478,7 @@ try {
   });
   await test("display: angka sesuai database (antrean = submitted+assigned; sedang = in_progress; selesai = siap konfirmasi + selesai terbaru), dibatalkan tidak tampil", async () => {
     const d = (await displayJson(null)).body;
-    const count = async (list) => (await pg.query(`select count(*)::int as c from orders where status in (${list.map((x) => `'${x}'`).join(",")})`)).rows[0].c;
+    const count = async (list) => (await lockedPg.query(`select count(*)::int as c from orders where status in (${list.map((x) => `'${x}'`).join(",")})`)).rows[0].c;
     assert.equal(d.queue.total, await count(["submitted", "assigned"]), "antrean");
     assert.equal(d.inProgress.total, await count(["in_progress", "internal_revision", "awaiting_requester"]), "sedang dikerjakan");
     const confirm = await count(["pending_confirmation"]);
@@ -6782,6 +7075,10 @@ try {
       const pageErrors = [];
       const p = await ctx2.newPage();
       p.on("pageerror", (e) => pageErrors.push(e.message));
+      const dbgLog = [];
+      p.on("console", (m) => dbgLog.push(`${m.type()}: ${m.text()}`));
+      p.on("framenavigated", (f) => { if (f === p.mainFrame()) dbgLog.push(`nav: ${f.url()}`); });
+      globalThis.__dbg_manager = async () => { await p.screenshot({ path: "/tmp/panduan-manager.png" }).catch(() => {}); console.log(`[DEBUG PANDUAN manager] url=${p.url()} pageErrors=${JSON.stringify(pageErrors)} log=${JSON.stringify(dbgLog.slice(-20))}`); };
       await p.goto(`${BASE}/dtic/panduan`);
       await p.getByRole("heading", { name: "Panduan Penggunaan" }).waitFor();
       const cardTitles = await p.locator("h3").allTextContents();
@@ -6811,6 +7108,9 @@ try {
       await p.waitForURL(/\/dtic\/orders$/);
       // Tutorial kedua: mulai manual, pastikan sorotan pada daftar pekerjaan sungguhan.
       await p.goto(`${BASE}/dtic/panduan`);
+      // Status kartu dibaca dari localStorage SETELAH halaman aktif; tunggu kartu tutorial pertama berstatus selesai
+      // ("Ulangi Tutorial") supaya "Mulai Tutorial" pertama benar-benar tutorial berikutnya, bukan kartu yang belum termuat statusnya.
+      await p.getByRole("button", { name: "Ulangi Tutorial" }).first().waitFor();
       await p.getByRole("button", { name: "Mulai Tutorial" }).first().click();
       await p.waitForURL(/\/dtic\/orders$/);
       await next(); // langkah 0 (sambutan, tanpa target) → langkah 1
@@ -6848,6 +7148,9 @@ try {
       assert.equal(await p.locator('[role="dialog"][aria-label^="Panduan:"]').count(), 0, "tidak ada overlay tersisa setelah refresh");
       assert.deepEqual(pageErrors, [], "tidak ada error React/konsol baru selama tour Manager");
       await ctx2.close();
+    } catch (error) {
+      await globalThis.__dbg_manager?.();
+      throw error;
     } finally {
       await browser.close();
     }
@@ -6893,6 +7196,10 @@ try {
       const pageErrors = [];
       const p = await ctx2.newPage();
       p.on("pageerror", (e) => pageErrors.push(e.message));
+      const dbgLog = [];
+      p.on("console", (m) => dbgLog.push(`${m.type()}: ${m.text()}`));
+      p.on("framenavigated", (f) => { if (f === p.mainFrame()) dbgLog.push(`nav: ${f.url()}`); });
+      globalThis.__dbg_pic = async () => { await p.screenshot({ path: "/tmp/panduan-pic.png" }).catch(() => {}); console.log(`[DEBUG PANDUAN pic] url=${p.url()} pageErrors=${JSON.stringify(pageErrors)} log=${JSON.stringify(dbgLog.slice(-20))}`); };
       await p.goto(`${BASE}/dtic/panduan`);
       await p.getByRole("heading", { name: "Panduan Penggunaan" }).waitFor();
       const cardTitles = await p.locator("h3").allTextContents();
@@ -6936,8 +7243,8 @@ try {
       await p.waitForURL(/\/dtic\/orders\/[0-9a-f-]{36}$/);
       await p.getByTestId("results").waitFor();
       await p.waitForFunction(() => document.querySelector('[data-testid="results"]')?.getBoundingClientRect().width > 0, null, { timeout: 5000 });
-      await next(); // → "Mengunggah dan mengajukan QC" (qc-actions), halaman yang sama
-      await p.waitForFunction(() => document.querySelector('[data-testid="qc-actions"]')?.getBoundingClientRect().width > 0, null, { timeout: 5000 });
+      await next(); // → "Mengunggah dan mengajukan QC" (panel Langkah berikutnya — selalu ada, walau pekerjaan belum dimulai)
+      await p.waitForFunction(() => document.querySelector('[data-testid="next-step"]')?.getBoundingClientRect().width > 0, null, { timeout: 5000 });
       // Tutup panduan — tombol Tutup selalu tersedia, tidak ada mutasi bisnis apa pun selama ini.
       await p.getByRole("button", { name: "Tutup panduan" }).click();
       assert.equal(await p.locator('[role="dialog"][aria-label^="Panduan:"]').count(), 0, "overlay tour tertutup");
@@ -6949,6 +7256,9 @@ try {
       assert.equal(await p.locator('[role="dialog"][aria-label^="Panduan:"]').count(), 0, "tidak ada overlay tersisa setelah refresh");
       assert.deepEqual(pageErrors, [], "tidak ada error React/konsol baru selama tour PIC");
       await ctx2.close();
+    } catch (error) {
+      await globalThis.__dbg_pic?.();
+      throw error;
     } finally {
       await browser.close();
     }
@@ -7212,7 +7522,7 @@ try {
     // Kolom yang dilindungi trigger (requested_deadline) hanya bisa "dimundurkan" langsung di database, untuk
     // mensimulasikan permintaan Pemohon yang sudah lewat — tidak ada jalur aplikasi yang bisa mengubahnya.
     const forcePast = (id) =>
-      pg.transaction(async (tx) => {
+      lockedPg.transaction(async (tx) => {
         await tx.query("set local session_replication_role = replica");
         await tx.query(
           "update orders set requested_deadline = now() - interval '5 days', deadline_at = now() - interval '5 days', stage_deadline_at = now() - interval '5 days' where id = $1",
@@ -7626,7 +7936,12 @@ try {
     const rcGet = (orderNumber, headers = {}) => fetch(`${BASE}/api/public/tracking/review?order=${encodeURIComponent(orderNumber)}`, { headers: { "x-forwarded-for": freshIp(), ...headers } });
     const rcPost = (body) => fetch(`${BASE}/api/public/tracking/review`, { method: "POST", headers: { "Content-Type": "application/json", "x-forwarded-for": freshIp() }, body: JSON.stringify(body) });
     const rcInternal = (id, body, cookie = STAFFC) => internal(`/api/internal/orders/${id}/review`, "POST", body, {}, cookie);
-    const stateOf = async (orderNumber) => { const r = await rcGet(orderNumber); assert.equal(r.status, 200, await r.clone().text()); return r.json(); };
+    const stateOf = async (orderNumber) => {
+      const r = await rcGet(orderNumber);
+      if (r.status !== 200) console.log(`[DEBUG RC] ${JSON.stringify({ orderNumber, status: r.status, db: await db`select order_number, status, brand_id is not null as ada_brand from orders where order_number = ${orderNumber ?? ""}` })}`);
+      assert.equal(r.status, 200, await r.clone().text());
+      return r.json();
+    };
     const rectAt = (i) => ({ rects: [{ x: 0.1, y: 0.05 + (i % 8) * 0.1, w: 0.3, h: 0.05 }] });
     const annotate = (o, n, extra = {}) =>
       rcPost({ orderNumber: o.orderNumber, action: "annotate", deliveryId: o.deliveryId, attachmentId: o.fileIds[0], kind: "area", page: 1 + (n % 2), geometry: rectAt(n), comment: `Catatan nomor ${n}`, requestKey: randomUUID(), ...extra });

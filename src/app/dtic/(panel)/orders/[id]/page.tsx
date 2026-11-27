@@ -3,7 +3,7 @@ import { can } from "@/lib/auth/permissions";
 import { AlarmClock, BellOff, CalendarClock, ExternalLink, FileCheck2, Highlighter, KeyRound, MessageSquare, FileText, ListChecks, Paperclip, Pencil, Send, ShieldCheck, Undo2, Users } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { connection } from "next/server";
+import { after, connection } from "next/server";
 import { notFound } from "next/navigation";
 import { Suspense, type ReactNode } from "react";
 import { AssignmentField } from "@/components/assignments/assignment-field";
@@ -17,6 +17,8 @@ import { WhatsappMessageButton } from "@/components/orders/whatsapp-message";
 import type { WaContext } from "@/lib/smart-whatsapp";
 import { ResultFiles, type ResultFileView } from "@/components/orders/result-files";
 import { ReviewCenter } from "@/components/review/review-center";
+import { FinalResult } from "@/components/orders/final-result";
+import { finalResultStatus, latestHandover } from "@/lib/final-result";
 import { ChatPanel } from "@/components/tracking/collab/chat-panel";
 import { awaitingPicClosure, latestResultIds, latestResultLinkIds, resultFileHistory, resultLinksUsed, RESULT_STAGE_LABEL, type ResultStage } from "@/lib/result-status";
 import { listResultFiles, listResultLinks } from "@/lib/server/repositories/results";
@@ -26,7 +28,9 @@ import { ESCALATION_THRESHOLD } from "@/lib/server/services/drive-escalation";
 import { DriveArchiveStatus, type DriveArchiveLogView } from "@/components/orders/drive-archive-status";
 import { WorkStepper } from "@/components/orders/work-stepper";
 import { deriveWorkStage } from "@/lib/work-stage";
-import { resultMaxFileBytes } from "@/lib/server/config";
+import { startTimer } from "@/lib/server/perf";
+import { resultDriveMaxBytes, resultMaxFileBytes } from "@/lib/server/config";
+import { isDriveActiveForUploads } from "@/lib/server/repositories/drive-settings";
 import { SlaBadge } from "@/components/orders/sla-badge";
 import { SlaConfirmButton } from "@/components/orders/sla-confirm-button";
 import { DeadlineAgreementPanel } from "@/components/orders/deadline-agreement-panel";
@@ -39,7 +43,7 @@ import { LinkButton } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { OrderDetailSkeleton } from "@/components/ui/skeletons";
 import { describeDeadline, formatDateTime, formatDeadline } from "@/lib/dates";
-import { availableWorkflowActions, completionNeedsNote, deriveRequesterDecision, DELIVERY_STATUS_LABEL, HANDOVER_CHANNEL_LABEL, QC_STATUS_LABEL, type HandoverChannel, type DeliveryStatus, type QcStatus, type RequesterDecision } from "@/lib/qc";
+import { availableWorkflowActions, completionNeedsNote, deriveRequesterDecision, lastDeliveryIsEmpty, DELIVERY_STATUS_LABEL, HANDOVER_CHANNEL_LABEL, QC_STATUS_LABEL, type HandoverChannel, type DeliveryStatus, type QcStatus, type RequesterDecision } from "@/lib/qc";
 import { UUID_RE } from "@/lib/server/http";
 import { listTeamMemberOptions } from "@/lib/server/repositories/master-data";
 import { getOrderDetail, listOrderActivity } from "@/lib/server/repositories/orders";
@@ -113,8 +117,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
   await connection();
   const session = await requireSession();
   if (!UUID_RE.test(id)) notFound();
-  // Staff yang tidak ditugaskan menerima 404 (tidak mengungkap keberadaan order).
-  if (!(await canAccessOrder(session, id))) notFound();
+  const timer = startTimer(`order-detail ${id}`);
   const canEdit = can(session.role, "orders.update");
   const canDelete = can(session.role, "orders.delete");
   const canAssign = can(session.role, "orders.manage_pic");
@@ -123,19 +126,25 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
   // PIC/Manager — disembunyikan total untuk role lain (bukan hanya tombolnya), bukan hanya di sini, lihat
   // juga authorize("drive.diagnose") di endpoint drive-sync.
   const canDiagnoseDrive = can(session.role, "drive.diagnose");
-  const order = await getOrderDetail(id);
-  if (!order) notFound();
-  // Sinkronisasi otomatis saat halaman dibuka (Fase 4) — DIBATASI oleh jendela dedupe di repository
-  // (dilewati diam-diam bila < 2 menit lalu), jadi membuka halaman berulang tidak memicu panggilan Drive
-  // berulang. Dijalankan SEBELUM listResultFiles di bawah agar file yang baru ditemukan langsung tampil.
-  await syncOrderDriveMetadata(id, { triggeredBy: "page_view" });
-  const [members, workloads, qcStatus, events, audit, managerNames, results, contacted, resultLinks, driveSyncState, driveLog, agreement] = await Promise.all([
-    listTeamMemberOptions(order.teamId),
-    canAssign && order.teamId ? getMemberWorkloads(order.teamId) : Promise.resolve([]),
-    getQcStatus(order.id),
-    listWorkflowEvents(order.id),
+  // Sinkronisasi Drive TIDAK lagi ditunggu di jalur render (sebelumnya ±24 panggilan Google + belasan kueri berurutan
+  // sebelum halaman muncul). Dijalankan SETELAH respons terkirim; tetap dibatasi jendela dedupe 2 menit di repository.
+  // Konsekuensi: file yang baru ditemukan di Drive tampil pada pembukaan berikutnya, bukan pada pembukaan ini.
+  after(async () => {
+    try {
+      await syncOrderDriveMetadata(id, { triggeredBy: "page_view" });
+    } catch (error) {
+      console.error("[order-detail] sinkronisasi Drive latar gagal:", error instanceof Error ? error.message : "error");
+    }
+  });
+  // Semua kueri yang hanya butuh id berjalan BERSAMAAN dengan pengecekan akses & detail order (sebelumnya berurutan:
+  // akses -> detail -> sinkronisasi -> 12 kueri). Pengecekan akses tetap menentukan 404 sebelum data apa pun dipakai.
+  const [allowed, order, qcStatus, events, audit, managerNames, results, contacted, resultLinks, driveSyncState, driveLog, agreement, driveActive] = await Promise.all([
+    canAccessOrder(session, id),
+    getOrderDetail(id),
+    getQcStatus(id),
+    listWorkflowEvents(id),
     // Perubahan PIC/deadline beserta alasannya hanya untuk role yang melihat seluruh order.
-    viewAll ? listOrderActivity(order.id) : Promise.resolve([]),
+    viewAll ? listOrderActivity(id) : Promise.resolve([]),
     listActiveManagerNames(),
     listResultFiles(id),
     hasContactedRequester(id, session.userId),
@@ -143,7 +152,18 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
     canDiagnoseDrive ? getOrderDriveSyncState(id) : Promise.resolve(null),
     canDiagnoseDrive ? listDriveReconcileLog(id) : Promise.resolve([]),
     getDeadlineAgreement(id),
+    // File besar (di atas batas sistem) diunggah langsung ke Google Drive — hanya bila integrasi Drive aktif.
+    isDriveActiveForUploads().catch(() => false),
   ]);
+  timer.mark("kueri-utama");
+  // Staff yang tidak ditugaskan menerima 404 (tidak mengungkap keberadaan order).
+  if (!allowed || !order) notFound();
+  const [members, workloads] = await Promise.all([
+    listTeamMemberOptions(order.teamId),
+    canAssign && order.teamId ? getMemberWorkloads(order.teamId) : Promise.resolve([]),
+  ]);
+  timer.mark("tim");
+  timer.flush();
   if (!qcStatus || !agreement) notFound();
 
   const now = new Date();
@@ -155,7 +175,9 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
     (t) => !(t.from === "assigned" && t.to === "in_progress" && agreement.status !== "agreed" && session.role !== "super_admin"),
   );
   const requesterDecision = deriveRequesterDecision(events.map((e) => ({ kind: e.kind, at: e.at, needsRevision: e.needsRevision })));
-  const ctx = { status: order.status, qcStatus, requesterDecision };
+  const finalHandover = latestHandover(events);
+  const lastDeliveryEmpty = lastDeliveryIsEmpty(events.map((e) => ({ kind: e.kind, at: e.at, link: e.link, detail: e.detail })));
+  const ctx = { status: order.status, qcStatus, requesterDecision, lastDeliveryEmpty };
   const actions = availableWorkflowActions(ctx, { role: session.role, isAssignee });
   const delivery = deliveryStatusOf(events);
   const fileIdsOf = (e: { detail: Record<string, unknown> }) => (Array.isArray(e.detail.resultFileIds) ? (e.detail.resultFileIds as string[]) : []);
@@ -177,6 +199,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
       canDelete: h.stage === "draft" && !h.usedInCompletion && !finished && (session.role === "super_admin" || r.uploadedBy === session.userId),
       driveSyncStatus: r.driveSyncStatus,
       driveSyncError: r.driveSyncError,
+      systemCopy: r.systemCopy,
     };
   });
   const TRIGGERED_BY_LABEL: Record<"page_view" | "manual" | "worker", string> = { page_view: "otomatis saat halaman dibuka", manual: "manual (tombol)", worker: "pemeriksaan harian" };
@@ -209,9 +232,10 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
   // ini berlaku untuk SEMUA role tanpa perlu tahu istilah "Drive"/"rekonsiliasi" — file itu hanya tidak
   // muncul di pilihan, bukan pesan error teknis.
   const existingResults = results
-    .filter((r) => (r.driveSyncStatus === null || r.driveSyncStatus === "synced") && r.reconcileStatus !== "missing")
+    // File dengan salinan sistem SELALU bisa dipakai, walau salinan Drive-nya gagal atau hilang.
+    .filter((r) => r.systemCopy || ((r.driveSyncStatus === null || r.driveSyncStatus === "synced") && r.reconcileStatus !== "missing"))
     .map((r) => ({ id: r.id, fileName: r.fileName, fileSize: r.fileSize, statusLabel: RESULT_STAGE_LABEL[resultHist[r.id].stage] }));
-  const hasUnavailableResult = results.some((r) => r.reconcileStatus === "missing");
+  const hasUnavailableResult = results.some((r) => r.reconcileStatus === "missing" && !r.systemCopy);
   // Konteks Smart WhatsApp: hanya dari peristiwa yang benar-benar tercatat.
   const workEvents = events.filter((e) => e.kind !== "whatsapp_opened");
   const lastWork = workEvents[0];
@@ -363,6 +387,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
                     orderNumber={order.orderNumber}
                     senderName={session.name}
                     reviewed={qcStatus === "approved" || requesterDecision !== "none"}
+                    deliveryEmpty={requesterDecision === "awaiting" && lastDeliveryEmpty}
                     actions={actions}
                     qcStatus={qcStatus}
                     requester={{ name: order.requesterName, whatsapp: order.requesterWhatsapp }}
@@ -370,6 +395,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
                     lastLink={lastResult?.link ?? null}
                     completionNeedsNote={completionNeedsNote(ctx)}
                     maxResultBytes={resultMaxFileBytes()}
+                    driveDirectMaxBytes={driveActive ? resultDriveMaxBytes() : 0}
                     existingResults={existingResults}
                     defaultResultIds={latestResultIds(events)}
                     resultLinks={resultLinks}
@@ -461,6 +487,16 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
               <p className="mt-1 text-[13px] text-ink-2">{revisionNote.actorName ?? (revisionNote.kind === "feedback_recorded" ? "PIC (mencatat masukan pemohon)" : "Manager")} · {formatDateTime(revisionNote.at)}</p>
             </div>
           )}
+
+          {/* Hasil akhir: apa yang diminta ↔ apa yang benar-benar diserahkan (dokumentasi hasil kerja pekerjaan ini). */}
+          <FinalResult
+            requested={{ designType: order.designType, title: order.title }}
+            handover={finalHandover}
+            files={finalHandover ? results.filter((r) => finalHandover.fileIds.includes(r.id)).map((r) => ({ id: r.id, fileName: r.fileName, mimeType: r.mimeType, fileSize: r.fileSize })) : []}
+            links={finalHandover ? resultLinks.filter((l) => finalHandover.linkIds.includes(l.id)).map((l) => ({ id: l.id, title: l.title, url: l.url })) : []}
+            status={finalResultStatus({ status: order.status, qcStatus, requesterDecision })}
+            completedAt={order.completedAt}
+          />
 
           {/* Deskripsi dari Pemohon: sumber utama pemahaman PIC (field brief_rich/brief dari form pengajuan), ditampilkan sekali. */}
           <Section title="Deskripsi dari Pemohon" icon={<FileText className="size-5 text-accent" aria-hidden="true" />} id="brief" testId="brief">

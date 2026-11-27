@@ -4,15 +4,21 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { DayPanel } from "@/components/calendar/day-panel";
+import { PicRoster } from "@/components/calendar/pic-roster";
+import { TaskList } from "@/components/calendar/task-list";
 import { DayAgenda, ListView, WeekView } from "@/components/calendar/agenda";
 import { CalendarLegend, MonthCalendar } from "@/components/calendar/month-calendar";
 import { PicFilterOptions } from "@/components/orders/order-filters";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import { PageHeader } from "@/components/ui/page-header";
 import { CalendarSkeleton } from "@/components/ui/skeletons";
 import { addDaysToKey, dateKeyToUtcStart, formatLongDate, formatMonthLabel, toDateKey, weekdayMondayFirst } from "@/lib/dates";
 import { anchorFromParams, calendarPeriod, sortFromParam, viewFromParam, type CalendarSort, type CalendarView } from "@/lib/calendar";
+import { can } from "@/lib/auth/permissions";
+import { sortRoster } from "@/lib/calendar-roster";
 import { orderScopeFor, requireSession } from "@/lib/server/auth";
+import { getMemberWorkloads } from "@/lib/server/repositories/workload";
 import { listBrands } from "@/lib/server/repositories/brands";
 import { listMemberOptions, listOrderTypes, listPriorities, listTeamsWithMembers } from "@/lib/server/repositories/master-data";
 import { listOrdersByDeadline, type CalendarFilters } from "@/lib/server/repositories/orders";
@@ -80,14 +86,18 @@ async function CalendarContent({ searchParams }: { searchParams: PageProps<"/dti
   const dayParam = first(sp, "day");
   const selectedDay = view === "month" && dayParam && dayParam >= period.fromKey && dayParam < period.toKey && dateKeyToUtcStart(dayParam) ? dayParam : undefined;
 
-  const [brands, members, priorities, teams, types, orders] = await Promise.all([
+  // Manager/Super Admin melihat seluruh order → daftar PIC di kiri (ala WhatsApp). PIC biasa hanya melihat tugasnya sendiri.
+  const viewAll = can(session.role, "orders.view_all");
+  const [brands, members, priorities, teams, types, orders, workloads] = await Promise.all([
     listBrands(),
     listMemberOptions(),
     listPriorities(),
     listTeamsWithMembers(),
     listOrderTypes(),
     listOrdersByDeadline({ from: dateKeyToUtcStart(period.fromKey)!, to: dateKeyToUtcStart(period.toKey)!, ...filters, scope }),
+    viewAll ? getMemberWorkloads(filters.teamId ?? null) : Promise.resolve([]),
   ]);
+  const selectedPicId = filters.pic && filters.pic !== "none" ? filters.pic : undefined;
 
   // Pekerjaan = satu baris per record (multi-PIC tidak diduplikasi). Pengelompokan per hari memakai deadline WIB.
   const byDay = new Map<string, OrderListItem[]>();
@@ -110,12 +120,17 @@ async function CalendarContent({ searchParams }: { searchParams: PageProps<"/dti
   const navHref = (key: string) => href({ date: key });
   const activeFilters = Object.entries(keep).filter(([, v]) => v).length;
   const selectedOrders = selectedDay ? (byDay.get(selectedDay) ?? []) : [];
+  const rosterRows = sortRoster(workloads.map((w) => ({ id: w.memberId, name: w.name, position: w.division, active: w.active, overdue: w.overdue }))).map((r) => ({ ...r, href: href({ pic: r.id, day: undefined }) }));
+  const selectedPicName = selectedPicId ? workloads.find((w) => w.memberId === selectedPicId)?.name ?? members.find((m) => m.id === selectedPicId)?.name : undefined;
 
   const periodLabel =
     view === "day" ? formatLongDate(`${period.anchorKey}T12:00:00+07:00`)
     : view === "week" ? `${formatLongDate(`${period.fromKey}T12:00:00+07:00`)} – ${formatLongDate(`${addDaysToKey(period.toKey, -1)}T12:00:00+07:00`)}`
     : formatMonthLabel(Number(period.fromKey.slice(0, 4)), Number(period.fromKey.slice(5, 7)));
   const dayAnchorKey = view === "month" ? todayKey : period.anchorKey;
+
+  const showTasks = view !== "list";
+  const taskTitle = viewAll ? (selectedPicName ? `Tugas ${selectedPicName}` : "Tugas semua PIC") : "Tugas saya";
 
   return (
     <div className="flex flex-col gap-4">
@@ -176,10 +191,16 @@ async function CalendarContent({ searchParams }: { searchParams: PageProps<"/dti
           <option value="">Semua status</option>
           {ORDER_STATUSES.map((s) => <option key={s} value={s}>{STATUS_META[s as keyof typeof STATUS_META].label}</option>)}
         </select>
-        <label htmlFor="cal-pic" className="sr-only">PIC</label>
-        <select id="cal-pic" name="pic" defaultValue={filters.pic ?? ""} className={control}>
-          <PicFilterOptions members={members} />
-        </select>
+        {viewAll ? (
+          filters.pic && <input type="hidden" name="pic" value={filters.pic} />
+        ) : (
+          <>
+            <label htmlFor="cal-pic" className="sr-only">PIC</label>
+            <select id="cal-pic" name="pic" defaultValue={filters.pic ?? ""} className={control}>
+              <PicFilterOptions members={members} />
+            </select>
+          </>
+        )}
         <label htmlFor="cal-brand" className="sr-only">Brand pemohon</label>
         <select id="cal-brand" name="brand" defaultValue={filters.brandId ?? ""} className={control}>
           <option value="">Semua brand</option>
@@ -203,6 +224,15 @@ async function CalendarContent({ searchParams }: { searchParams: PageProps<"/dti
         )}
       </form>
 
+      {/* Tiga panel sama tinggi: daftar PIC | kalender | daftar tugas. Panel samping mengikuti tinggi kalender dan
+          menggulir di dalamnya (absolute inset-0), sehingga tidak ada panel yang lebih pendek atau lebih panjang. */}
+      <div className={cn("grid items-stretch gap-4", viewAll ? (showTasks ? "lg:grid-cols-[19rem_minmax(0,1fr)] 2xl:grid-cols-[19rem_minmax(0,1fr)_19rem]" : "lg:grid-cols-[19rem_minmax(0,1fr)]") : showTasks ? "2xl:grid-cols-[minmax(0,1fr)_22rem]" : undefined)}>
+        {viewAll && (
+          <div className="relative h-80 lg:h-auto lg:min-h-[34rem]">
+            <div className="absolute inset-0"><PicRoster rows={rosterRows} allHref={href({ pic: undefined, day: undefined })} selectedId={selectedPicId} total={rosterRows.length} /></div>
+          </div>
+        )}
+        <div className="flex min-w-0 flex-col gap-4">
       {view === "month" && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -227,6 +257,13 @@ async function CalendarContent({ searchParams }: { searchParams: PageProps<"/dti
       {view === "list" && (
         <ListView orders={sortOrders(orders, sort)} sort={sort} sortHref={(s) => href({ sort: s === "deadline" ? undefined : s })} now={now} />
       )}
+        </div>
+        {showTasks && (
+          <div className="relative h-[32rem] lg:col-span-full 2xl:col-span-1 2xl:h-auto 2xl:min-h-[34rem]">
+            <div className="absolute inset-0"><TaskList orders={orders} title={taskTitle} subtitle={`${orders.length} pekerjaan · ${periodLabel}`} now={now} /></div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

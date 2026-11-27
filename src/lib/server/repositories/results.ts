@@ -1,7 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type postgres from "postgres";
-import { DriveApiError, ensureResultCategoryFolder, moveResultFileToFolder, uploadResultToDrive } from "@/lib/server/drive";
+import { DriveApiError, driveClient, ensureResultCategoryFolder, moveResultFileToFolder, uploadResultToDrive } from "@/lib/server/drive";
 import { driveResultFileName, type DriveSyncStatus, type ResultCategory } from "@/lib/drive";
 import { sql } from "@/lib/server/db";
 import { AppError, NotFoundError, pgErrorCode } from "@/lib/server/errors";
@@ -25,21 +25,24 @@ export type ResultFile = {
   reconcileStatus: "missing" | "moved_out" | null;
   /** Folder Drive TERKINI file ini (drive_folder_id) — dipakai tautan "Buka folder Drive". null bila bukan file berbasis Drive. */
   driveFolderId: string | null;
+  /** Salinan isi file tersimpan di penyimpanan sistem (storage_path) — tetap bisa diunduh walau Drive gagal/terhapus. */
+  systemCopy: boolean;
 };
 
 export async function listResultFiles(orderId: string): Promise<ResultFile[]> {
   const rows = await sql()<{
     id: string; file_name: string; mime_type: string; file_size: number; created_at: Date; full_name: string | null; uploaded_by: string | null;
-    sync_status: DriveSyncStatus | null; sync_error: string | null; reconcile_status: "missing" | "moved_out" | null; drive_folder_id: string | null;
+    sync_status: DriveSyncStatus | null; sync_error: string | null; reconcile_status: "missing" | "moved_out" | null; drive_folder_id: string | null; system_copy: boolean;
   }[]>`
-    select a.id, a.file_name, a.mime_type, a.file_size, a.created_at, u.full_name, a.uploaded_by, a.sync_status, a.sync_error, a.reconcile_status, a.drive_folder_id
+    select a.id, a.file_name, a.mime_type, a.file_size, a.created_at, u.full_name, a.uploaded_by, a.sync_status, a.sync_error, a.reconcile_status, a.drive_folder_id,
+           (a.storage_path is not null) as system_copy
     from order_attachments a left join app_users u on u.id = a.uploaded_by
     where a.order_id = ${orderId} and a.kind = 'result'
     order by a.created_at desc, a.file_name`;
   return rows.map((r) => ({
     id: r.id, fileName: r.file_name, mimeType: r.mime_type, fileSize: Number(r.file_size), uploadedAt: r.created_at.toISOString(),
     uploaderName: r.full_name, uploadedBy: r.uploaded_by, driveSyncStatus: r.sync_status, driveSyncError: r.sync_error,
-    reconcileStatus: r.reconcile_status, driveFolderId: r.drive_folder_id,
+    reconcileStatus: r.reconcile_status, driveFolderId: r.drive_folder_id, systemCopy: r.system_copy,
   }));
 }
 
@@ -72,7 +75,7 @@ const ORDER_CONTEXT_COLUMNS = "o.id as order_id, o.order_number, o.requester_nam
  */
 async function firstQcSubmittedAt(orderId: string): Promise<Date | null> {
   const [r] = await sql()<{ created_at: Date }[]>`
-    select created_at from order_workflow_events where order_id = ${orderId} and kind = 'qc_submitted' order by created_at asc limit 1`;
+    select created_at from order_workflow_events where order_id = ${orderId} and kind in ('qc_submitted', 'delivery_recorded') order by created_at asc limit 1`;
   return r?.created_at ?? null;
 }
 
@@ -106,36 +109,29 @@ async function claimRowForSync(db: ReturnType<typeof sql>, id: string): Promise<
  * dari src/lib/server/repositories/qc.ts), karena pada saat unggah sistem belum tahu file ini akan dipakai
  * untuk apa — itu baru diketahui saat PIC menekan "Ajukan QC".
  */
-async function syncRowToDrive(row: ClaimedRow, bytes: Uint8Array): Promise<SavedFile> {
+/** Folder draf (02_Proses_Pengerjaan) dan nama file Drive untuk satu baris hasil — dipakai unggah lewat server maupun langsung. */
+async function draftDriveTarget(row: Pick<ClaimedRow, "order_id" | "order_number" | "requester_name" | "design_type" | "title" | "file_name">): Promise<{ folderId: string; driveFileName: string }> {
+  const priorCount = (await sql()<{ c: number }[]>`select count(*)::int as c from order_attachments where order_id = ${row.order_id} and kind = 'result'`)[0]?.c ?? 0;
+  const version = Math.max(1, priorCount);
+  const picName = await primaryAssigneeName(row.order_id);
+  const submittedAt = (await firstQcSubmittedAt(row.order_id)) ?? new Date();
+  const folderId = await ensureResultCategoryFolder({ picName, submittedAt, requesterName: row.requester_name, orderNumber: row.order_number, orderTitle: row.title, category: "proses_pengerjaan" });
+  const driveFileName = driveResultFileName({
+    orderNumber: row.order_number,
+    requesterName: row.requester_name,
+    picName,
+    designType: row.design_type,
+    category: "proses_pengerjaan",
+    version,
+    uploadedAt: new Date(),
+    ext: getExtension(row.file_name) || "bin",
+  });
+  return { folderId, driveFileName };
+}
+
+async function syncRowToDrive(row: ClaimedRow, bytes: Uint8Array, opts: { throwOnFail?: boolean } = {}): Promise<SavedFile> {
   try {
-    // Destructure defensif: count(*) selalu mengembalikan tepat satu baris secara normal, TAPI di bawah
-    // tekanan konkurensi berat (koneksi tunggal diperebutkan) terbukti bisa resolve kosong — lebih baik
-    // version jatuh ke 1 daripada melempar "Cannot read properties of undefined" yang tidak informatif.
-    const priorCount = (await sql()<{ c: number }[]>`select count(*)::int as c from order_attachments where order_id = ${row.order_id} and kind = 'result'`)[0]?.c ?? 0;
-    const version = Math.max(1, priorCount);
-    const picName = await primaryAssigneeName(row.order_id);
-    // Sebelum pengajuan QC pertama, belum ada "tanggal penyerahan" yang pasti — folder draf memakai waktu
-    // unggah ini sebagai nilai sementara. Setelah pernah diajukan (mis. unggahan baru untuk revisi), pakai
-    // tanggal pengajuan pertama yang sudah tercatat, supaya tetap konsisten dengan folder Hasil Awal/Revisi.
-    const submittedAt = (await firstQcSubmittedAt(row.order_id)) ?? new Date();
-    const folderId = await ensureResultCategoryFolder({
-      picName,
-      submittedAt,
-      requesterName: row.requester_name,
-      orderNumber: row.order_number,
-      orderTitle: row.title,
-      category: "proses_pengerjaan",
-    });
-    const driveFileName = driveResultFileName({
-      orderNumber: row.order_number,
-      requesterName: row.requester_name,
-      picName,
-      designType: row.design_type,
-      category: "proses_pengerjaan",
-      version,
-      uploadedAt: new Date(),
-      ext: getExtension(row.file_name) || "bin",
-    });
+    const { folderId, driveFileName } = await draftDriveTarget(row);
     const { file } = await uploadResultToDrive({ folderId, fileName: driveFileName, mimeType: row.mime_type, bytes, idempotencyKey: row.upload_key });
     const [updated] = await sql()<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`
       update order_attachments
@@ -147,7 +143,12 @@ async function syncRowToDrive(row: ClaimedRow, bytes: Uint8Array): Promise<Saved
   } catch (error) {
     const message = error instanceof DriveApiError ? error.message : "Tidak dapat menghubungi Google Drive.";
     console.error("[results] sinkronisasi Drive gagal:", error instanceof Error ? error.message : "error");
-    await sql()`update order_attachments set sync_status = 'failed', sync_error = ${message} where id = ${row.id}`;
+    await sql()`update order_attachments set sync_status = 'failed', sync_error = ${message}, sync_locked_at = null where id = ${row.id}`;
+    // File sudah aman di penyimpanan sistem → unggahan TIDAK gagal; hanya salinan Drive yang perlu dicoba lagi.
+    if (opts.throwOnFail === false) {
+      const [cur] = await sql()<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`select id, file_name, mime_type, file_size from order_attachments where id = ${row.id}`;
+      return { ...toFile(cur), driveSyncStatus: "failed" };
+    }
     throw new AppError(`File belum tersimpan di Google Drive: ${message} Coba lagi.`, 503);
   }
 }
@@ -218,70 +219,35 @@ export async function saveResultFile(
 ): Promise<{ file: SavedFile; duplicate: boolean }> {
   const db = sql();
   const find = async () =>
-    (await db<{ id: string; file_name: string; mime_type: string; file_size: number; sync_status: DriveSyncStatus | null; order_number: string | null; upload_key: string }[]>`
-      select oa.id, oa.file_name, oa.mime_type, oa.file_size, oa.sync_status, o.order_number, oa.upload_key
+    (await db<{ id: string; file_name: string; mime_type: string; file_size: number; sync_status: DriveSyncStatus | null; order_number: string | null; upload_key: string; storage_path: string | null }[]>`
+      select oa.id, oa.file_name, oa.mime_type, oa.file_size, oa.sync_status, o.order_number, oa.upload_key, oa.storage_path
       from order_attachments oa join orders o on o.id = oa.order_id
       where oa.order_id = ${orderId} and oa.upload_key = ${file.uploadKey}`)[0];
   const existing = await find();
-  if (existing && (existing.sync_status === null || existing.sync_status === "synced")) {
+  // Sudah tersimpan: di storage saja (tanpa Drive), sudah tersinkron, ATAU punya salinan sistem (Drive menyusul lewat retry).
+  if (existing && (existing.sync_status === null || existing.sync_status === "synced" || existing.storage_path)) {
     return { file: { ...toFile(existing), driveSyncStatus: existing.sync_status }, duplicate: true };
   }
 
-  if (!(await isDriveActiveForUploads())) {
-    // Driver lama (local/Supabase), tidak berubah sama sekali dari sebelum fitur Drive ada. Berlaku juga
-    // bila env sudah terisi tapi Super Admin belum menekan "Aktifkan Integrasi" di dashboard.
-
-    const storagePath = buildStoragePath(orderId, randomUUID(), file.ext);
-    await storage().put(storagePath, file.bytes, file.mimeType);
-    try {
-      const [row] = await db<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`
-        insert into order_attachments (order_id, file_name, storage_path, mime_type, file_size, kind, uploaded_by, upload_key)
-        values (${orderId}, ${file.fileName}, ${storagePath}, ${file.mimeType}, ${file.bytes.byteLength}, 'result', ${actorUserId}, ${file.uploadKey})
-        returning id, file_name, mime_type, file_size`;
-      return { file: { ...toFile(row), driveSyncStatus: null }, duplicate: false };
-    } catch (error) {
-      await storage().remove([storagePath]).catch(() => {});
-      if (pgErrorCode(error) === "23505") {
-        const again = await find();
-        if (again) return { file: { ...toFile(again), driveSyncStatus: again.sync_status }, duplicate: true };
-      }
-      throw error;
-    }
-  }
-
-  // Driver Drive: klaim/buat baris 'pending' singkat (tanpa menahan transaksi selama memanggil Drive),
-  // lalu unggah, lalu simpan hasil. "jangan menyatakan upload berhasil sebelum file tersimpan": status
-  // hanya menjadi 'synced' setelah Drive benar-benar mengonfirmasi dan metadata tersimpan.
-  let row: ClaimedRow;
-  if (existing) {
-    const claimed = await claimRowForSync(db, existing.id);
-    if (!claimed) {
-      // Permintaan lain sudah mengklaim/menyelesaikan baris ini tepat sekarang; laporkan keadaan terkini.
+  // Pembagian penyimpanan menurut ukuran (keputusan pengguna): file yang lewat server (kecil, sampai batas sistem)
+  // disimpan HANYA di penyimpanan sistem (Supabase) — tidak disalin ke Google Drive. File besar diunggah langsung
+  // ke Google Drive (lihat startDirectDriveUpload). Keduanya tetap tercatat lengkap di database.
+  const storagePath = buildStoragePath(orderId, randomUUID(), file.ext);
+  await storage().put(storagePath, file.bytes, file.mimeType);
+  try {
+    const [row] = await db<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`
+      insert into order_attachments (order_id, file_name, storage_path, mime_type, file_size, kind, uploaded_by, upload_key)
+      values (${orderId}, ${file.fileName}, ${storagePath}, ${file.mimeType}, ${file.bytes.byteLength}, 'result', ${actorUserId}, ${file.uploadKey})
+      returning id, file_name, mime_type, file_size`;
+    return { file: { ...toFile(row), driveSyncStatus: null }, duplicate: false };
+  } catch (error) {
+    await storage().remove([storagePath]).catch(() => {});
+    if (pgErrorCode(error) === "23505") {
       const again = await find();
-      return { file: { ...toFile(again!), driveSyncStatus: again!.sync_status }, duplicate: true };
+      if (again) return { file: { ...toFile(again), driveSyncStatus: again.sync_status }, duplicate: true };
     }
-    row = claimed;
-  } else {
-    const [order] = await db<{ order_number: string; requester_name: string; design_type: string; title: string; created_at: Date }[]>`
-      select order_number, requester_name, design_type, title, created_at from orders where id = ${orderId}`;
-    if (!order) throw new NotFoundError("Order tidak ditemukan.");
-    try {
-      const [inserted] = await db<{ id: string; file_name: string; mime_type: string; upload_key: string }[]>`
-        insert into order_attachments (order_id, file_name, mime_type, file_size, kind, uploaded_by, upload_key, sync_status, sync_locked_at)
-        values (${orderId}, ${file.fileName}, ${file.mimeType}, ${file.bytes.byteLength}, 'result', ${actorUserId}, ${file.uploadKey}, 'pending', now())
-        returning id, file_name, mime_type, upload_key`;
-      row = { ...inserted, order_id: orderId, order_number: order.order_number, requester_name: order.requester_name, design_type: order.design_type, title: order.title, created_at: order.created_at };
-    } catch (error) {
-      if (pgErrorCode(error) === "23505") {
-        // Permintaan paralel dengan kunci sama membuat baris lebih dulu; proses baris itu, bukan membuat baru.
-        const again = await find();
-        if (again) return saveResultFile(orderId, file, actorUserId);
-      }
-      throw error;
-    }
+    throw error;
   }
-
-  return { file: await syncRowToDrive(row, file.bytes), duplicate: false };
 }
 
 /**
@@ -291,21 +257,29 @@ export async function saveResultFile(
  * peramban) perlu pengguna memilih berkas itu lagi — tombol Coba Lagi di UI meminta ini secara eksplisit.
  * Idempoten lewat kunci upload_key BARIS INI (bukan kunci baru), sama seperti alur unggah pertama.
  */
-export async function retryResultSync(orderId: string, fileId: string, bytes: Uint8Array): Promise<{ file: SavedFile; duplicate: boolean }> {
+export async function retryResultSync(orderId: string, fileId: string, bytes?: Uint8Array): Promise<{ file: SavedFile; duplicate: boolean }> {
   if (!(await isDriveActiveForUploads())) throw new AppError("Integrasi Google Drive sedang nonaktif.", 503);
   const db = sql();
-  const [current] = await db<{ sync_status: DriveSyncStatus | null; uploaded_by: string | null }[]>`
-    select sync_status, uploaded_by from order_attachments where id = ${fileId} and order_id = ${orderId} and kind = 'result'`;
+  const [current] = await db<{ sync_status: DriveSyncStatus | null; uploaded_by: string | null; storage_path: string | null }[]>`
+    select sync_status, uploaded_by, storage_path from order_attachments where id = ${fileId} and order_id = ${orderId} and kind = 'result'`;
   if (!current) throw new NotFoundError("File hasil tidak ditemukan.");
   if (current.sync_status === "synced") return { file: { ...(await listOneForRetry(orderId, fileId)), driveSyncStatus: "synced" }, duplicate: true };
   if (current.sync_status === null) throw new AppError("File ini tidak memakai Google Drive.", 422);
 
+  // Tanpa berkas dari pengguna: pakai salinan sistem (tidak perlu memilih file lagi).
+  let data = bytes;
+  if (!data) {
+    if (!current.storage_path) throw new AppError("Pilih file yang sama lagi untuk mengunggah ulang ke Google Drive.", 422, { file: "Pilih file hasil." });
+    const body = await storage().get(current.storage_path);
+    if (!body) throw new AppError("Salinan sistem file ini tidak ditemukan. Pilih file yang sama lagi.", 422, { file: "Pilih file hasil." });
+    data = new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+  }
   const claimed = await claimRowForSync(db, fileId);
   if (!claimed) {
     const again = await listOneForRetry(orderId, fileId);
     return { file: { ...again, driveSyncStatus: "pending" }, duplicate: true };
   }
-  return { file: await syncRowToDrive(claimed, bytes), duplicate: false };
+  return { file: await syncRowToDrive(claimed, data), duplicate: false };
 }
 
 async function listOneForRetry(orderId: string, fileId: string) {
@@ -374,10 +348,96 @@ export async function assertResultFiles(tx: postgres.TransactionSql, orderId: st
   if (ids.length === 0) return;
   const unique = [...new Set(ids)];
   // reconcile_status = 'missing' = terbukti hilang dari Drive saat rekonsiliasi (lihat doSync di
-  // drive-sync.ts) — tidak boleh dipakai untuk mengajukan/menyerahkan apa pun, sama seperti file yang
-  // memang tidak ada. Pesan TETAP yang sudah ada (operasional, bukan istilah Drive/rekonsiliasi).
+  // drive-sync.ts) — tidak boleh dipakai KECUALI masih punya salinan sistem. Pesan TETAP yang sudah ada
+  // (operasional, bukan istilah Drive/rekonsiliasi).
   const rows = await tx<{ id: string }[]>`
     select id from order_attachments
-    where order_id = ${orderId} and kind = 'result' and id in ${tx(unique)} and reconcile_status is distinct from 'missing'`;
+    where order_id = ${orderId} and kind = 'result' and id in ${tx(unique)}
+      -- Isi file harus benar-benar ada: salinan sistem, ATAU file Drive yang tidak terbukti hilang. Unggahan
+      -- langsung yang belum selesai (tanpa keduanya) tidak bisa dipakai.
+      and (storage_path is not null or (drive_file_id is not null and reconcile_status is distinct from 'missing'))`;
   if (rows.length !== unique.length) throw new AppError("Sebagian file hasil tidak ditemukan pada pekerjaan ini. Muat ulang halaman lalu coba lagi.", 422, { resultFileIds: "File hasil tidak valid." });
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Unggah LANGSUNG ke Google Drive (file besar). Isi file tidak melewati server aplikasi: server hanya membuka
+// sesi resumable di folder draf pekerjaan, lalu memverifikasi hasilnya (kepemilikan lewat appProperties,
+// ukuran, dan format dari byte awal) sebelum mencatatnya. Tidak ada salinan sistem untuk jalur ini.
+// ---------------------------------------------------------------------------------------------------------
+
+export async function startDirectDriveUpload(
+  orderId: string,
+  input: { uploadKey: string; fileName: string; mimeType: string; size: number; origin: string },
+  actorUserId: string,
+): Promise<{ fileId: string; sessionUrl: string }> {
+  if (!(await isDriveActiveForUploads())) throw new AppError("Unggah file besar langsung ke Google Drive memerlukan integrasi Drive yang aktif. Gunakan \"Link hasil\" untuk file besar.", 409);
+  const db = sql();
+  const [order] = await db<{ order_number: string; requester_name: string; design_type: string; title: string; created_at: Date }[]>`
+    select order_number, requester_name, design_type, title, created_at from orders where id = ${orderId}`;
+  if (!order) throw new NotFoundError("Order tidak ditemukan.");
+  const [existing] = await db<{ id: string; drive_file_id: string | null; storage_path: string | null }[]>`
+    select id, drive_file_id, storage_path from order_attachments where order_id = ${orderId} and upload_key = ${input.uploadKey}`;
+  if (existing && (existing.drive_file_id || existing.storage_path)) throw new AppError("File ini sudah tersimpan.", 409);
+  let rowId = existing?.id;
+  if (!rowId) {
+    try {
+      const [row] = await db<{ id: string }[]>`
+        insert into order_attachments (order_id, file_name, mime_type, file_size, kind, uploaded_by, upload_key, sync_status)
+        values (${orderId}, ${input.fileName}, ${input.mimeType}, ${input.size}, 'result', ${actorUserId}, ${input.uploadKey}, 'pending')
+        returning id`;
+      rowId = row.id;
+    } catch (error) {
+      if (pgErrorCode(error) === "23505") return startDirectDriveUpload(orderId, input, actorUserId);
+      throw error;
+    }
+  }
+  try {
+    const { folderId, driveFileName } = await draftDriveTarget({ order_id: orderId, order_number: order.order_number, requester_name: order.requester_name, design_type: order.design_type, title: order.title, file_name: input.fileName });
+    const client = await driveClient();
+    const sessionUrl = await client.createResumableSession({ folderId, fileName: driveFileName, mimeType: input.mimeType, size: input.size, idempotencyKey: input.uploadKey, origin: input.origin });
+    await db`update order_attachments set drive_folder_id = ${folderId}, sync_error = null where id = ${rowId}`;
+    return { fileId: rowId, sessionUrl };
+  } catch (error) {
+    const message = error instanceof DriveApiError ? error.message : "Tidak dapat menghubungi Google Drive.";
+    await db`update order_attachments set sync_status = 'failed', sync_error = ${message} where id = ${rowId}`;
+    throw new AppError(`Belum bisa mengunggah ke Google Drive: ${message}`, 503);
+  }
+}
+
+export async function completeDirectDriveUpload(
+  orderId: string,
+  fileId: string,
+  driveFileId: string,
+  check: { maxBytes: number; contentMatches: (ext: string, head: Uint8Array) => boolean },
+): Promise<SavedFile> {
+  const db = sql();
+  const [row] = await db<{ id: string; file_name: string; upload_key: string; drive_file_id: string | null; storage_path: string | null; drive_folder_id: string | null }[]>`
+    select id, file_name, upload_key, drive_file_id, storage_path, drive_folder_id from order_attachments
+    where id = ${fileId} and order_id = ${orderId} and kind = 'result'`;
+  if (!row || row.storage_path) throw new NotFoundError("File hasil tidak ditemukan.");
+  if (row.drive_file_id === driveFileId) {
+    const [cur] = await db<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`select id, file_name, mime_type, file_size from order_attachments where id = ${fileId}`;
+    return { ...toFile(cur), driveSyncStatus: "synced" };
+  }
+  const client = await driveClient();
+  const meta = await client.getUploadedFile(driveFileId);
+  // Kepemilikan: file harus membawa kunci unggah baris INI (diset server saat membuka sesi) — mencegah klien
+  // "mengklaim" file Drive lain yang kebetulan diketahui ID-nya.
+  if (!meta || meta.appProperties.idempotencyKey !== row.upload_key) throw new AppError("File di Google Drive tidak cocok dengan unggahan ini.", 422);
+  const reject = async (msg: string) => {
+    await client.deleteFile(driveFileId).catch(() => {});
+    await db`delete from order_attachments where id = ${fileId}`;
+    throw new AppError(msg, 422, { file: msg });
+  };
+  if (meta.size <= 0) await reject(`File "${row.file_name}" kosong.`);
+  if (meta.size > check.maxBytes) await reject(`File "${row.file_name}" melebihi batas unggah langsung ke Google Drive.`);
+  const head = await client.readFileHead(driveFileId, 1024);
+  if (!check.contentMatches(getExtension(row.file_name), head)) await reject(`Isi file "${row.file_name}" tidak sesuai dengan formatnya.`);
+  const [updated] = await db<{ id: string; file_name: string; mime_type: string; file_size: number }[]>`
+    update order_attachments
+    set drive_file_id = ${meta.id}, drive_folder_id = ${meta.parents[0] ?? row.drive_folder_id}, drive_web_view_link = ${meta.webViewLink}, file_size = ${meta.size},
+        sync_status = 'synced', sync_error = null, synced_at = now()
+    where id = ${fileId}
+    returning id, file_name, mime_type, file_size`;
+  return { ...toFile(updated), driveSyncStatus: "synced" };
 }

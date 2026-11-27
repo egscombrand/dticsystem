@@ -34,20 +34,25 @@ export async function POST(request: Request, ctx: RouteContext<"/api/internal/or
     const max = resultMaxFileBytes();
     const declared = Number(request.headers.get("content-length") ?? 0);
     if (declared > max + 64 * 1024) throw new AppError(`File melebihi batas ${Math.round(max / 1024 / 1024)} MB.`, 413, { file: "File terlalu besar." });
-    let form: FormData;
-    try {
-      form = await request.formData();
-    } catch {
-      throw new AppError("Unggahan tidak terbaca. Coba lagi.", 400);
+    // Berkas dari pengguna OPSIONAL: tanpa berkas, salinan sistem file itu yang diunggah ulang ke Drive.
+    let bytes: Uint8Array | undefined;
+    if ((request.headers.get("content-type") ?? "").includes("multipart/form-data")) {
+      let form: FormData;
+      try {
+        form = await request.formData();
+      } catch {
+        throw new AppError("Unggahan tidak terbaca. Coba lagi.", 400);
+      }
+      const file = form.get("file");
+      if (file && typeof file !== "string") {
+        const fileName = sanitizeFileName(file.name);
+        const basic = checkResultFileBasics({ name: fileName, size: file.size }, max);
+        if (basic) throw new AppError(basic, 422, { file: basic });
+        const ext = getExtension(fileName);
+        bytes = new Uint8Array(await file.arrayBuffer());
+        if (!resultContentMatches(ext, bytes.subarray(0, 1024))) throw new AppError(`Isi file "${fileName}" tidak sesuai dengan formatnya.`, 422, { file: "Isi file tidak sesuai format." });
+      }
     }
-    const file = form.get("file");
-    if (!file || typeof file === "string") throw new AppError("Pilih file hasil.", 422, { file: "Pilih file hasil." });
-    const fileName = sanitizeFileName(file.name);
-    const basic = checkResultFileBasics({ name: fileName, size: file.size }, max);
-    if (basic) throw new AppError(basic, 422, { file: basic });
-    const ext = getExtension(fileName);
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (!resultContentMatches(ext, bytes.subarray(0, 1024))) throw new AppError(`Isi file "${fileName}" tidak sesuai dengan formatnya.`, 422, { file: "Isi file tidak sesuai format." });
 
     const result = await retryResultSync(id, fileId, bytes);
     return json({ ok: true, ...result }, result.duplicate ? 200 : 201);

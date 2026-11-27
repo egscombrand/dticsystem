@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { availableWorkflowActions, checkWorkflowAction, completionNeedsNote, HANDOVER_CHANNEL_LABEL, handoverProblem, SELECTABLE_HANDOVER_CHANNELS, type QcActor, type QcContext , closesWithoutReview, lacksReview } from "@/lib/qc";
+import { availableWorkflowActions, lastDeliveryIsEmpty, checkWorkflowAction, completionNeedsNote, HANDOVER_CHANNEL_LABEL, handoverProblem, SELECTABLE_HANDOVER_CHANNELS, type QcActor, type QcContext , closesWithoutReview, lacksReview } from "@/lib/qc";
 
 const pic: QcActor = { role: "staff", isAssignee: true };
 const otherStaff: QcActor = { role: "staff", isAssignee: false };
@@ -187,5 +187,33 @@ describe("penutupan tanpa review", () => {
   it("Manager non-PIC menutup tanpa penanda; setelah ada review PIC juga tanpa penanda", () => {
     expect(closesWithoutReview(base, manager)).toBe(false);
     expect(closesWithoutReview({ ...base, qcStatus: "approved" }, pic)).toBe(false);
+  });
+});
+
+describe("melengkapi pengiriman kosong", () => {
+  const awaiting = (over: Partial<QcContext> = {}): QcContext => ({ status: "in_progress", qcStatus: "none", requesterDecision: "awaiting", ...over });
+
+  it("lastDeliveryIsEmpty: kosong bila tanpa file, link hasil, dan tautan; memakai pengiriman TERAKHIR", () => {
+    const e = (at: string, detail: Record<string, unknown>, link: string | null = null) => ({ kind: "delivery_recorded" as const, at, link, detail });
+    expect(lastDeliveryIsEmpty([])).toBe(false);
+    expect(lastDeliveryIsEmpty([e("2026-11-01T01:00:00Z", { resultFileIds: [], resultLinkIds: [] })])).toBe(true);
+    expect(lastDeliveryIsEmpty([e("2026-11-01T01:00:00Z", { resultFileIds: ["a"] })])).toBe(false);
+    expect(lastDeliveryIsEmpty([e("2026-11-01T01:00:00Z", {}, "https://x.example")])).toBe(false);
+    expect(lastDeliveryIsEmpty([e("2026-11-01T01:00:00Z", { resultFileIds: ["a"] }), e("2026-11-02T01:00:00Z", { resultFileIds: [] })])).toBe(true);
+  });
+
+  it("menunggu keputusan pemohon: kirim ulang HANYA bila pengiriman terakhir kosong dan membawa file/link", () => {
+    expect(check("record_delivery", awaiting(), pic, { confirmSent: true }).ok).toBe(false);
+    expect(check("record_delivery", awaiting({ lastDeliveryEmpty: true }), pic, { confirmSent: true }).ok).toBe(true);
+    const noAtt = checkWorkflowAction({ action: "record_delivery", ctx: awaiting({ lastDeliveryEmpty: true }), actor: pic, confirmSent: true, hasAttachments: false });
+    expect(noAtt.ok).toBe(false);
+    expect(!noAtt.ok && noAtt.status).toBe(409);
+    expect(!noAtt.ok && noAtt.message).toMatch(/Lampirkan file atau link/);
+    const withAtt = checkWorkflowAction({ action: "record_delivery", ctx: awaiting({ lastDeliveryEmpty: true }), actor: pic, confirmSent: true, hasAttachments: true });
+    expect(withAtt.ok).toBe(true);
+  });
+
+  it("pemohon sudah memutuskan: tidak bisa dikirim ulang walau pengiriman terakhir kosong", () => {
+    expect(check("record_delivery", { status: "in_progress", qcStatus: "none", requesterDecision: "approved", lastDeliveryEmpty: true }, pic, { confirmSent: true }).ok).toBe(false);
   });
 });

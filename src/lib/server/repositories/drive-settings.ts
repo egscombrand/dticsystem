@@ -102,6 +102,19 @@ export async function isDriveActiveForUploads(): Promise<boolean> {
 }
 
 /** Simpan hasil "Uji Koneksi". Gagal menyimpan (migration belum ada) tidak menggagalkan pengujian itu sendiri. */
+/** Hasil pemeriksaan koneksi OTOMATIS (worker) — sama seperti "Uji Koneksi" tetapi tanpa pelaku/audit akun. */
+export async function recordAutomaticDriveTest(ok: boolean, message: string): Promise<void> {
+  const safeMessage = message.slice(0, 300);
+  try {
+    await sql()`
+      insert into drive_integration_settings (id, last_test_at, last_test_ok, last_test_message)
+      values (1, now(), ${ok}, ${safeMessage})
+      on conflict (id) do update set last_test_at = now(), last_test_ok = ${ok}, last_test_message = ${safeMessage}`;
+  } catch (error) {
+    if (!isMissingTable(error)) throw error;
+  }
+}
+
 export async function recordDriveTest(ok: boolean, message: string, actorId: string): Promise<DriveIntegrationState> {
   const safeMessage = message.slice(0, 300);
   try {

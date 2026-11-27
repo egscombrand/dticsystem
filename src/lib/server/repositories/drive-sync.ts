@@ -5,8 +5,8 @@ import { findResultCategoryFolder } from "@/lib/server/drive/index";
 import { isDriveActiveForUploads } from "@/lib/server/repositories/drive-settings";
 import { primaryAssigneeName } from "@/lib/server/repositories/orders";
 import { firstQcSubmittedAt } from "@/lib/server/repositories/qc";
-import { ESCALATION_THRESHOLD, sendDriveEscalationAlert } from "@/lib/server/services/drive-escalation";
-import { RESULT_CATEGORY_FOLDER, type ResultCategory } from "@/lib/drive";
+import { ESCALATION_THRESHOLD } from "@/lib/server/services/drive-escalation";
+import { DriveApiError, RESULT_CATEGORY_FOLDER, type ResultCategory } from "@/lib/drive";
 import type { DriveFileMeta } from "@/lib/server/drive/client";
 import { pgErrorCode } from "@/lib/server/errors";
 
@@ -124,6 +124,16 @@ export async function syncOrderDriveMetadata(orderId: string, opts: { force?: bo
 
   try {
     const result = await doSync(orderId);
+    if (result.authFailed) {
+      // Koneksi Google Drive yang bermasalah (token dicabut/kedaluwarsa) adalah masalah INTEGRASI untuk semua pekerjaan:
+      // tidak dihitung sebagai kegagalan arsip pekerjaan ini dan tidak memicu eskalasi apa pun.
+      const message = "Koneksi Google Drive perlu dihubungkan ulang oleh Super Admin (Pengaturan → Integrasi Google Drive).";
+      await db`
+        update order_drive_sync set last_sync_at = now(), last_sync_status = 'failed', last_sync_message = ${message}, last_sync_locked_at = null
+        where order_id = ${orderId}`;
+      await logReconcileAttempt(orderId, { status: "failed", message, errors: result.errors, triggeredBy });
+      return { skipped: false, ...result, status: "failed", message };
+    }
     await db`
       update order_drive_sync set last_sync_at = now(), last_sync_status = ${result.status}, last_sync_message = ${result.message}, last_sync_locked_at = null
       where order_id = ${orderId}`;
@@ -157,18 +167,13 @@ async function recordOutcomeAndMaybeEscalate(orderId: string, status: "success" 
     where order_id = ${orderId}
     returning consecutive_fail_count, escalated_at`;
   if (!row || row.escalated_at !== null || row.consecutive_fail_count < ESCALATION_THRESHOLD) return;
-  const [order] = await db<{ order_number: string; title: string }[]>`select order_number, title from orders where id = ${orderId}`;
-  if (!order) return;
-  try {
-    const sent = await sendDriveEscalationAlert(order.order_number, order.title, row.consecutive_fail_count);
-    if (sent.ok) await db`update order_drive_sync set escalated_at = now() where order_id = ${orderId}`;
-    else console.error(`[drive-sync] eskalasi ${order.order_number} tidak terkirim: ${sent.message}`);
-  } catch (error) {
-    console.error("[drive-sync] eskalasi gagal:", error instanceof Error ? error.message : "error");
-  }
+  // Keputusan pengguna: pesan galat TIDAK dikirim ke grup Telegram. Ambang tetap dicatat (escalated_at) dan
+  // terlihat oleh Super Admin di halaman detail pekerjaan → Hasil pekerjaan, serta di log server.
+  await db`update order_drive_sync set escalated_at = now() where order_id = ${orderId}`;
+  console.warn(`[drive-sync] arsip Drive order ${orderId} gagal/sebagian ${row.consecutive_fail_count}x berturut-turut — periksa di halaman detail.`);
 }
 
-type DoSyncResult = { status: "success" | "partial" | "failed"; message: string; discovered: number; updated: number; missing: number; movedOut: number; errors: string[] };
+type DoSyncResult = { status: "success" | "partial" | "failed"; message: string; discovered: number; updated: number; missing: number; movedOut: number; errors: string[]; /** Kegagalan karena koneksi Drive (token/kredensial), bukan karena arsip pekerjaan ini. */ authFailed?: boolean };
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : "Tidak dapat menghubungi Google Drive.");
 
@@ -190,16 +195,25 @@ async function doSync(orderId: string): Promise<DoSyncResult> {
   // Folder kategori hasil order ini (hanya yang SUDAH ADA — findResultCategoryFolder tidak membuat apa pun).
   const categoryFolders: { category: ResultCategory; folderId: string }[] = [];
   let folderLookupFailed = 0;
+  let authFailed = false;
   const errors: string[] = [];
-  for (const category of RESULT_CATEGORIES) {
-    try {
-      const folderId = await findResultCategoryFolder({ picName, submittedAt, requesterName: order.requester_name, orderNumber: order.order_number, orderTitle: order.title, category });
-      if (folderId) categoryFolders.push({ category, folderId });
-    } catch (error) {
+  const noteAuth = (e: unknown) => { if (e instanceof DriveApiError && e.reason === "auth") authFailed = true; };
+  // Paralel: awalan jalur yang sama dipakai bersama lewat cache pencarian (lihat resolveFolderChain).
+  const lookups = await Promise.allSettled(
+    RESULT_CATEGORIES.map((category) =>
+      findResultCategoryFolder({ picName, submittedAt, requesterName: order.requester_name, orderNumber: order.order_number, orderTitle: order.title, category }),
+    ),
+  );
+  lookups.forEach((r, i) => {
+    const category = RESULT_CATEGORIES[i];
+    if (r.status === "fulfilled") {
+      if (r.value) categoryFolders.push({ category, folderId: r.value });
+    } else {
       folderLookupFailed += 1;
-      errors.push(`Folder kategori "${RESULT_CATEGORY_FOLDER[category]}": ${errorText(error)}`);
+      noteAuth(r.reason);
+      errors.push(`Folder kategori "${RESULT_CATEGORY_FOLDER[category]}": ${errorText(r.reason)}`);
     }
-  }
+  });
   const knownFolderIds = new Set(categoryFolders.map((c) => c.folderId));
 
   const existingRows = await db<{ id: string; drive_file_id: string | null; file_name: string; drive_folder_id: string | null }[]>`
@@ -239,6 +253,7 @@ async function doSync(orderId: string): Promise<DoSyncResult> {
       updated += 1;
     } catch (error) {
       perFileFailed += 1;
+      noteAuth(error);
       errors.push(`File "${row.file_name}": ${errorText(error)}`);
     }
   }
@@ -274,7 +289,7 @@ async function doSync(orderId: string): Promise<DoSyncResult> {
   const status = totalFailed === 0 ? "success" : updated + discovered > 0 || existingRows.length === 0 ? "partial" : "failed";
   const parts = [`${updated} diperbarui`, `${discovered} ditemukan baru`, `${missing} tidak ditemukan`, `${movedOut} pindah folder`];
   if (totalFailed > 0) parts.push(`${totalFailed} gagal dibaca`);
-  return { status, message: parts.join(", "), discovered, updated, missing, movedOut, errors };
+  return { status, message: parts.join(", "), discovered, updated, missing, movedOut, errors, authFailed };
 }
 
 export type ReconcileAllResult = {

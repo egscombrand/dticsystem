@@ -1,12 +1,12 @@
 "use client";
 
-import { Download, Eye, FileArchive, FileImage, FileSpreadsheet, FileText, ImageOff, Maximize2, Paperclip, Presentation } from "lucide-react";
+import { Download, FileArchive, FileImage, FileSpreadsheet, FileText, ImageOff, Maximize2, Paperclip, Presentation } from "lucide-react";
 import { useState } from "react";
+import { PreviewButton } from "@/components/orders/preview-button";
 import { Modal } from "@/components/ui/modal";
 import { formatFileSize } from "@/lib/files";
 import type { OrderAttachment } from "@/lib/types";
 
-const PREVIEWABLE = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
 const isImage = (a: OrderAttachment) => a.mimeType === "image/png" || a.mimeType === "image/jpeg" || a.mimeType === "image/webp";
 
 function typeLabel(a: OrderAttachment): string {
@@ -95,11 +95,7 @@ export function AttachmentGallery({ attachments }: { attachments: OrderAttachmen
                 <p className="text-xs text-ink-3">{typeLabel(a)} · {formatFileSize(a.fileSize)}</p>
               </div>
               <div className="flex shrink-0 gap-1">
-                {PREVIEWABLE.has(a.mimeType) && (
-                  <a href={`/api/internal/attachments/${a.id}?inline=1`} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-2 hover:bg-subtle hover:text-ink" aria-label={`Lihat ${a.fileName}`}>
-                    <Eye className="size-4" aria-hidden="true" /> <span className="hidden sm:inline">Lihat</span>
-                  </a>
-                )}
+                <PreviewButton id={a.id} fileName={a.fileName} mimeType={a.mimeType} />
                 <a href={`/api/internal/attachments/${a.id}`} className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-medium text-accent hover:bg-accent-soft" aria-label={`Unduh ${a.fileName}`}>
                   <Download className="size-4" aria-hidden="true" /> <span className="hidden sm:inline">Unduh</span>
                 </a>

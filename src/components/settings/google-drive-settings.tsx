@@ -11,7 +11,7 @@ import { Modal } from "@/components/ui/modal";
 import { TableScroll } from "@/components/ui/table-scroll";
 import { ApiError, internalRequest } from "@/lib/client/api";
 import { formatDateTime } from "@/lib/dates";
-import { DRIVE_ADMIN_STATUS_LABEL, DRIVE_ADMIN_STATUS_TONE, type DriveAdminStatus } from "@/lib/drive";
+import { DRIVE_ADMIN_STATUS_LABEL, DRIVE_ADMIN_STATUS_TONE, driveConnectionMode, type DriveAdminStatus } from "@/lib/drive";
 
 type FailedSync = { orderId: string; orderNumber: string; fileName: string; syncError: string | null; updatedAt: string };
 
@@ -173,6 +173,25 @@ export function GoogleDriveSettings(props: GoogleDriveSettingsProps) {
   return (
     <div className="flex flex-col gap-5">
       {msg && <Alert kind={msg.kind}>{msg.text}</Alert>}
+
+      {(() => {
+        const conn = driveConnectionMode({ configOk: props.configOk, sharedDrive: props.usesSharedDrive, oauthConnected: props.oauthConnected });
+        return (
+          <Card>
+            <div className="flex flex-col gap-3 p-5" data-testid="drive-connection-mode" data-mode={conn.mode}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-[15px] font-semibold text-ink">Daya tahan koneksi Google Drive</h2>
+                <Badge tone={conn.tone} dot>{conn.label}</Badge>
+              </div>
+              <p className="text-sm text-ink-2">{conn.detail}</p>
+              <p className="text-[13px] text-ink-3">
+                Pemeriksaan koneksi terakhir: {props.lastTestAt ? `${formatDateTime(props.lastTestAt)} — ${props.lastTestOk ? "berhasil" : "gagal"}` : "belum pernah"}
+                {props.lastTestMessage ? ` (${props.lastTestMessage})` : ""}. Sistem memeriksa otomatis setiap 6 jam; hasilnya hanya tampil di sini, tidak dikirim ke Telegram.
+              </p>
+            </div>
+          </Card>
+        );
+      })()}
 
       <Card>
         <CardHeader

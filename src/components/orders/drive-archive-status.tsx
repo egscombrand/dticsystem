@@ -105,7 +105,7 @@ export function DriveArchiveStatus({ orderId, state }: { orderId: string; state:
         <p className="flex items-start gap-2 rounded-lg bg-bad/10 px-3 py-2 text-[13px] text-bad">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
           Rekonsiliasi gagal/sebagian {state.consecutiveFailCount}x berturut-turut.
-          {state.escalatedAtLabel ? ` Peringatan sudah dikirim ke tim pada ${state.escalatedAtLabel}.` : ""} Mohon periksa manual.
+          {state.escalatedAtLabel ? ` Ditandai perlu diperiksa sejak ${state.escalatedAtLabel}.` : ""} Mohon periksa manual.
         </p>
       )}
       {!escalated && state.consecutiveFailCount > 0 && (

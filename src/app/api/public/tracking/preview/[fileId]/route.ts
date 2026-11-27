@@ -2,7 +2,7 @@ import { NotFoundError } from "@/lib/server/errors";
 import { assertUuid, errorResponse, json } from "@/lib/server/http";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
 import { findOrderForTracking, getAttachment, isResultFileDeliveredToRequester } from "@/lib/server/repositories/orders";
-import { convertPresentationToPdf, PDF_RESPONSE_HEADERS, readAttachmentBytes } from "@/lib/server/presentation-preview";
+import { convertPresentationToPdf, OFFICE_PREVIEW_EXTS, PDF_RESPONSE_HEADERS, readAttachmentBytes } from "@/lib/server/presentation-preview";
 import { normalizeOrderNumber, ORDER_NUMBER_RE } from "@/lib/server/services/tracking";
 import { getExtension } from "@/lib/files";
 
@@ -20,7 +20,7 @@ export async function GET(request: Request, ctx: RouteContext<"/api/public/track
     const a = await getAttachment(fileId);
     if (!a || a.order_id !== order.id || !(await isResultFileDeliveredToRequester(order.id, fileId))) throw new NotFoundError("Berkas tidak ditemukan.");
     const ext = getExtension(a.file_name);
-    if (ext !== "ppt" && ext !== "pptx") throw new NotFoundError("Berkas tidak ditemukan.");
+    if (!OFFICE_PREVIEW_EXTS.has(ext)) throw new NotFoundError("Berkas tidak ditemukan.");
     const pdf = await convertPresentationToPdf(`${a.id}:${a.file_size}`, await readAttachmentBytes(a), ext);
     return new Response(new Uint8Array(pdf), { headers: { ...PDF_RESPONSE_HEADERS, "Content-Length": String(pdf.length) } });
   } catch (error) {

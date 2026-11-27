@@ -90,7 +90,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<{ access
     const bodyText = await res.text().catch(() => "");
     console.error(`[drive-oauth] refreshAccessToken -> HTTP ${res.status}: ${bodyText.slice(0, 1000)}`);
     // 400 invalid_grant berarti refresh token sudah dicabut/kedaluwarsa — koneksi harus dihubungkan ulang.
-    throw new DriveApiError(`Token OAuth Google Drive tidak valid lagi (HTTP ${res.status}). Hubungkan ulang.`, "permanent", res.status);
+    throw new DriveApiError(`Token OAuth Google Drive tidak valid lagi (HTTP ${res.status}). Hubungkan ulang.`, "permanent", res.status, "auth");
   }
   const data = (await res.json()) as { access_token: string; expires_in: number };
   return { accessToken: data.access_token, expiresIn: data.expires_in };

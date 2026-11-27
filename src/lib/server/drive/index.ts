@@ -1,4 +1,5 @@
 import "server-only";
+import { resolveFolderChain, type FolderLookupCache } from "@/lib/drive-folder-chain";
 import { resolveDriveConfig, type DriveConfig } from "@/lib/server/drive/config";
 import { GoogleDriveClient, type DriveClient, type DriveFile } from "@/lib/server/drive/client";
 import { refreshAccessToken } from "@/lib/server/drive/oauth-client";
@@ -82,6 +83,11 @@ async function oauthClientOrNull(): Promise<DriveClient | null> {
  * terhubung — tetap berfungsi untuk operasi metadata (folder) seperti sebelumnya.
  */
 export async function driveClient(): Promise<DriveClient> {
+  // Shared Drive dikonfigurasi → SELALU akun layanan. Shared Drive memakai kuota organisasi (bukan kuota akun
+  // pribadi), jadi akun layanan bisa mengunggah, dan koneksi TIDAK bergantung pada login/token OAuth seseorang
+  // yang bisa kedaluwarsa (mis. aplikasi OAuth berstatus "Testing" → token dibatalkan Google tiap 7 hari).
+  const cfg = resolveDriveConfig(process.env);
+  if (cfg.ok && cfg.sharedDriveId) return serviceAccountClient();
   const oauth = await oauthClientOrNull();
   if (oauth) return oauth;
   return serviceAccountClient();
@@ -148,6 +154,8 @@ export async function ensureResultCategoryFolder(input: {
  * sinkronisasi metadata (Fase 3/6): sinkronisasi tidak boleh membuat folder baru, hanya membaca yang
  * sudah ada. null bila folder kategori ini belum pernah dibuat sama sekali (belum ada upload ke sana).
  */
+const folderLookupCache: FolderLookupCache = new Map();
+
 export async function findResultCategoryFolder(input: {
   picName: string | null;
   submittedAt: Date;
@@ -158,14 +166,9 @@ export async function findResultCategoryFolder(input: {
 }): Promise<string | null> {
   const cfg = requireConfig();
   const client = await driveClient();
-  let parent = cfg.rootFolderId;
-  for (const segment of driveResultFolderPath(input)) {
-    const found = await client.findFolder(parent, segment);
-    if (!found) return null;
-    parent = found.id;
-  }
-  return parent;
+  return resolveFolderChain((p, name) => client.findFolder(p, name), cfg.rootFolderId, driveResultFolderPath(input), folderLookupCache);
 }
+
 
 export type DriveUploadResult = { file: DriveFile; folderId: string };
 

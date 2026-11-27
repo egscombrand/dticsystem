@@ -137,3 +137,20 @@ export function resultContentMatches(ext: string, head: Uint8Array): boolean {
       return contentMatchesExtension(ext, head.subarray(0, 16));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Pratinjau lampiran (ikon mata)
+// ---------------------------------------------------------------------------
+
+const NATIVE_PREVIEW_MIME = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "text/plain"]);
+const OFFICE_EXTS = new Set(["doc", "docx", "xls", "xlsx", "ppt", "pptx"]);
+
+/**
+ * Cara menampilkan lampiran: "native" = browser membukanya langsung (gambar, PDF, teks); "converted" = server
+ * mengonversi dokumen Word/Excel/PowerPoint ke PDF dulu; "none" = tidak ada pratinjau (mis. ZIP/PSD/AI — unduh saja).
+ */
+export function previewKind(mimeType: string, fileName: string): "native" | "converted" | "none" {
+  if (NATIVE_PREVIEW_MIME.has(mimeType)) return "native";
+  if (OFFICE_EXTS.has(getExtension(fileName))) return "converted";
+  return "none";
+}

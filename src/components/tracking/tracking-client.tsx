@@ -395,6 +395,8 @@ const TABS: { id: TabId; label: string }[] = [
 
 /** Tab awal yang paling berguna: ada keputusan menunggu Pemohon → langsung ke sana (tombol aksi tidak tersembunyi). */
 function initialTab(view: TrackingView): TabId {
+  // Tautan dari pesan WhatsApp PIC (?tab=files) langsung membuka "File & Hasil".
+  if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("tab") === "files") return "files";
   if (view.deadlineAgreement.pending) return "deadline";
   if (view.deliveries.some((d) => d.decision === "awaiting")) return "files";
   return "summary";

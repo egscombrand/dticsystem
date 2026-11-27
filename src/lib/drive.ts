@@ -11,6 +11,9 @@ export class DriveApiError extends Error {
     /** "transient" boleh dicoba ulang (timeout, 429, 5xx); "permanent" tidak (403 izin, 404, dsb). */
     public readonly kind: "transient" | "permanent",
     public readonly status?: number,
+    /** "auth" = koneksi/kredensial Google Drive bermasalah (token OAuth dicabut/kedaluwarsa, autentikasi akun layanan gagal) —
+     *  masalah INTEGRASI yang berlaku untuk semua pekerjaan, bukan masalah arsip satu pekerjaan. */
+    public readonly reason?: "auth",
   ) {
     super(message);
     this.name = "DriveApiError";
@@ -174,3 +177,40 @@ export const DRIVE_ADMIN_STATUS_TONE: Record<DriveAdminStatus, StatusTone> = {
   active: "success",
   active_config_broken: "danger",
 };
+
+/**
+ * Jenis koneksi Google Drive yang SEDANG dipakai dan apakah koneksi itu bisa kedaluwarsa. Murni (diuji unit).
+ * - permanent        : akun layanan + Drive bersama — tidak bergantung login seseorang, tidak kedaluwarsa.
+ * - oauth_expiring   : login OAuth pemilik folder — Google membatalkan tokennya tiap 7 hari bila aplikasi OAuth
+ *                      masih berstatus "Testing" (penyebab putus berulang sebelumnya).
+ * - service_account_my_drive : akun layanan tanpa Drive bersama — tidak kedaluwarsa, tetapi tidak punya kuota
+ *                      penyimpanan sehingga unggah isi file ke My Drive biasa ditolak Google.
+ * - off              : Drive belum dikonfigurasi.
+ */
+export type DriveConnectionMode = "permanent" | "oauth_expiring" | "service_account_my_drive" | "off";
+
+export function driveConnectionMode(input: { configOk: boolean; sharedDrive: boolean; oauthConnected: boolean }): {
+  mode: DriveConnectionMode;
+  label: string;
+  detail: string;
+  tone: "success" | "warning" | "danger" | "neutral";
+} {
+  if (!input.configOk) return { mode: "off", label: "Belum dikonfigurasi", detail: "Isi kredensial akun layanan dan ID folder di environment.", tone: "neutral" };
+  if (input.sharedDrive) {
+    return { mode: "permanent", label: "Permanen — tidak kedaluwarsa", detail: "Memakai akun layanan dan Drive bersama. Tidak bergantung pada login siapa pun, jadi tidak putus setiap 7 hari.", tone: "success" };
+  }
+  if (input.oauthConnected) {
+    return {
+      mode: "oauth_expiring",
+      label: "Bisa terputus (OAuth)",
+      detail: "Memakai login OAuth. Bila aplikasi OAuth di Google Cloud masih berstatus \"Testing\", Google membatalkan izinnya setiap 7 hari. Pindahkan ke Drive bersama (isi GOOGLE_DRIVE_SHARED_DRIVE_ID) agar permanen.",
+      tone: "warning",
+    };
+  }
+  return {
+    mode: "service_account_my_drive",
+    label: "Akun layanan tanpa Drive bersama",
+    detail: "Tidak kedaluwarsa, tetapi akun layanan tidak punya kuota penyimpanan sehingga unggah file ke My Drive biasa ditolak Google. Isi GOOGLE_DRIVE_SHARED_DRIVE_ID.",
+    tone: "danger",
+  };
+}

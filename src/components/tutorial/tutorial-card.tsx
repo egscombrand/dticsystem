@@ -28,6 +28,9 @@ export function TutorialCard({ tutorial }: { tutorial: Tutorial }) {
   const { startTutorial, namespace } = useTutorial();
   const [status, setStatus] = useState<TutorialStatus>("not_started");
   const [stepIndex, setStepIndex] = useState(0);
+  // Tombol baru aktif setelah progres terbaca — sebelum itu label "Mulai Tutorial" belum tentu benar
+  // (tutorial yang sudah selesai sempat tampil "Mulai" dan bisa terklik sebelum statusnya termuat).
+  const [loaded, setLoaded] = useState(false);
   const Icon = ICONS[tutorial.icon];
 
   useEffect(() => {
@@ -35,6 +38,7 @@ export function TutorialCard({ tutorial }: { tutorial: Tutorial }) {
       const p = getTutorialProgress(tutorial.id, namespace);
       setStatus(p.status);
       setStepIndex(p.stepIndex);
+      setLoaded(true);
     };
     sync();
   }, [tutorial.id, namespace]);
@@ -65,6 +69,7 @@ export function TutorialCard({ tutorial }: { tutorial: Tutorial }) {
         <Button
           size="sm"
           variant={status === "not_started" ? "primary" : "secondary"}
+          disabled={!loaded}
           onClick={() => startTutorial(tutorial.id, status === "in_progress" ? stepIndex : 0)}
           icon={<PlayCircle className="size-4" aria-hidden="true" />}
         >

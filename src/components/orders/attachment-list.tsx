@@ -1,8 +1,7 @@
-import { Download, Eye, FileText, Paperclip } from "lucide-react";
+import { Download, FileText, Paperclip } from "lucide-react";
+import { PreviewButton } from "@/components/orders/preview-button";
 import { formatFileSize } from "@/lib/files";
 import type { OrderAttachment } from "@/lib/types";
-
-const PREVIEWABLE = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
 
 export function AttachmentList({ attachments }: { attachments: OrderAttachment[] }) {
   if (attachments.length === 0) {
@@ -22,17 +21,7 @@ export function AttachmentList({ attachments }: { attachments: OrderAttachment[]
             <p className="text-xs text-ink-3">{formatFileSize(a.fileSize)}</p>
           </div>
           <div className="flex shrink-0 gap-1">
-            {PREVIEWABLE.has(a.mimeType) && (
-              <a
-                href={`/api/internal/attachments/${a.id}?inline=1`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-2 hover:bg-subtle hover:text-ink"
-                aria-label={`Lihat ${a.fileName}`}
-              >
-                <Eye className="size-4" aria-hidden="true" /> <span className="hidden sm:inline">Lihat</span>
-              </a>
-            )}
+            <PreviewButton id={a.id} fileName={a.fileName} mimeType={a.mimeType} />
             <a
               href={`/api/internal/attachments/${a.id}`}
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-medium text-accent hover:bg-accent-soft"

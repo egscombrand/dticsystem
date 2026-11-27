@@ -116,11 +116,21 @@ export function ProductTour() {
   useEffect(() => {
     if (!step) return;
     panelRef.current?.focus();
-    if (rect && step.target) {
-      document.querySelector(step.target.selector)?.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stepIndex, active?.id]);
+
+  // Gulir ke elemen yang disorot SEKALI per langkah, begitu elemennya benar-benar ada. Sebelumnya hanya dicoba
+  // saat langkah berganti — bila halaman tujuan baru selesai dimuat setelahnya, target tetap di bawah layar dan
+  // panel (beserta tombol "Berikutnya") ikut terdorong ke luar layar.
+  const scrolledFor = useRef<string | null>(null);
+  const hasTarget = rect !== null;
+  useEffect(() => {
+    if (!step?.target || !hasTarget || !active) return;
+    const key = `${active.id}:${stepIndex}`;
+    if (scrolledFor.current === key) return;
+    scrolledFor.current = key;
+    document.querySelector(step.target.selector)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [hasTarget, step, stepIndex, active]);
 
   // Ukur tinggi panel SUNGGUHAN (konten tiap langkah berbeda panjang) supaya perhitungan ruang tersedia
   // akurat, bukan tebakan tetap — dipakai computePlacement pada render berikutnya. Dependensi memakai

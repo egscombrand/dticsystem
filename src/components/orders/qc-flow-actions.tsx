@@ -51,6 +51,7 @@ export function QcFlowActions({
   orderNumber,
   senderName,
   reviewed,
+  deliveryEmpty,
   actions,
   qcStatus,
   requester,
@@ -58,6 +59,7 @@ export function QcFlowActions({
   lastLink,
   completionNeedsNote,
   maxResultBytes,
+  driveDirectMaxBytes,
   existingResults,
   defaultResultIds,
   resultLinks,
@@ -70,6 +72,8 @@ export function QcFlowActions({
   senderName: string;
   /** Sudah ada review nyata: Manager menyetujui atau hasil sudah diserahkan ke pemohon. */
   reviewed: boolean;
+  /** Pengiriman terakhir ke pemohon tercatat tanpa file/link: boleh dilengkapi dengan menambahkan file/link. */
+  deliveryEmpty: boolean;
   actions: WorkflowAction[];
   qcStatus: QcStatus;
   requester: { name: string; whatsapp: string | null };
@@ -77,6 +81,8 @@ export function QcFlowActions({
   lastLink: string | null;
   completionNeedsNote: boolean;
   maxResultBytes: number;
+  /** >0 = file di atas maxResultBytes diunggah langsung ke Google Drive (Drive aktif), sampai batas ini. */
+  driveDirectMaxBytes: number;
   existingResults: ExistingResult[];
   /** File dari penyerahan/persetujuan terakhir: dipilih otomatis sebagai referensi. */
   defaultResultIds: string[];
@@ -111,6 +117,8 @@ export function QcFlowActions({
   const [recipient, setRecipient] = useState("");
   const [uploaded, setUploaded] = useState<UploadedResult[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [failedUploads, setFailedUploads] = useState(0);
+  const [noFilesOk, setNoFilesOk] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [uploaderKey, setUploaderKey] = useState(0);
   const resultIds = attachMode === "existing" ? [...picked] : attachMode === "upload" ? uploaded.map((u) => u.id) : [];
@@ -159,9 +167,10 @@ export function QcFlowActions({
     attachMode === "existing" ? existingResults.filter((r) => picked.has(r.id)) : attachMode === "upload" ? uploaded : [];
   const defaultMessage = [
     `Halo ${requester.name}, hasil pekerjaan "${orderTitle}" (${orderNumber}) sudah siap.`,
-    ...(sendFiles.length > 0 && origin ? [["File hasil:", ...sendFiles.map((f) => `• ${f.fileName}: ${origin}/api/public/tracking/files/${f.id}?order=${encodeURIComponent(orderNumber)}`)].join("\n")] : []),
+    // SATU tautan ke "File & Hasil": semua file (pratinjau + unduh), Review Center, dan tombol tanggapan ada di sana.
+    ...(sendFiles.length > 0 ? [[`Berisi ${sendFiles.length} file:`, ...sendFiles.map((f) => `• ${f.fileName}`)].join("\n")] : []),
     ...(links.some((l) => pickedLinks.has(l.id)) ? [["Tautan hasil:", ...links.filter((l) => pickedLinks.has(l.id)).map((l) => `• ${l.title}: ${l.url}`)].join("\n")] : []),
-    ...(origin ? [`Lihat riwayat dan beri tanggapan di: ${origin}/riwayat?order=${encodeURIComponent(orderNumber)}`] : []),
+    ...(origin ? [`Lihat hasil dan beri tanggapan di: ${origin}/riwayat?order=${encodeURIComponent(orderNumber)}&tab=files`] : []),
     "Silakan diperiksa. Bila ada masukan atau revisi, kabari kami lewat riwayat pengajuan atau balas pesan ini. Terima kasih.",
     `— ${senderName}, Tim DTIC`,
   ].join("\n\n");
@@ -202,11 +211,14 @@ export function QcFlowActions({
     setNeedsRevision(null);
     setUploaded([]);
     setUploading(false);
+    setFailedUploads(0);
+    setNoFilesOk(false);
     setChannel("");
     setRecipient("");
     const defaults = defaultResultIds.filter((id) => existingResults.some((r) => r.id === id));
     setPicked(new Set(defaults));
-    setAttachMode(defaults.length > 0 ? "existing" : "none");
+    // Melengkapi pengiriman yang kosong: area unggah langsung terbuka (bukan "Tidak melampirkan file"), supaya tidak terlewat.
+    setAttachMode(defaults.length > 0 ? "existing" : next === "handover" && deliveryEmpty ? "upload" : "none");
     setUploaderKey((k) => k + 1);
     setLinks(resultLinks);
     setPickedLinks(new Set(defaultResultLinkIds.filter((id) => resultLinks.some((l) => l.id === id))));
@@ -272,17 +284,20 @@ export function QcFlowActions({
     }
   }
 
+  const hasAttachmentNow = resultIds.length > 0 || linkIds.length > 0;
   const canConfirm = (() => {
     if (busy || !dialog || uploading) return false;
     const linkOk = link.trim() === "" || URL_RE.test(link.trim());
     if (dialog === "handover") {
+      // Unggahan yang GAGAL tidak boleh terlewat diam-diam: hapus atau coba lagi dulu.
+      if (failedUploads > 0) return false;
       if (dest === "manager") {
         if (!linkOk) return false;
         // Dengan lampiran (file ATAU link) → sudah ada hasil yang dapat ditinjau di DTIC Nexus; tanpa
         // keduanya → keterangan penyerahan di luar aplikasi wajib.
         return resultIds.length > 0 || linkIds.length > 0 || (channel !== "" && note.trim().length >= EXTERNAL_NOTE_MIN);
       }
-      if (dest === "requester") return linkOk && (!waNumber || message.trim().length > 0);
+      if (dest === "requester") return linkOk && (!waNumber || message.trim().length > 0) && (hasAttachmentNow || (!deliveryEmpty && noFilesOk));
       return false;
     }
     if (dialog === "request_revision" || dialog === "request_access") return note.trim().length > 0;
@@ -290,6 +305,23 @@ export function QcFlowActions({
     if (dialog === "complete") return (!completionNeedsNote || note.trim().length >= COMPLETION_NOTE_MIN) && linkOk && closureChecks.every(Boolean);
     return true;
   })();
+
+  // Alasan tombol "Ya, Selesaikan" belum aktif — ditampilkan di footer agar jelas apa yang kurang (bukan sekadar abu-abu).
+  const handoverMissing = dialog === "handover" && dest
+    ? [
+        failedUploads > 0 && `${failedUploads} file gagal diunggah (hapus atau coba lagi)`,
+        uploading && "tunggu unggahan file selesai",
+        dest === "requester" && !hasAttachmentNow && (deliveryEmpty ? "lampirkan file atau link hasil" : !noFilesOk && 'lampirkan file/link, atau centang "Kirim tanpa file hasil"'),
+      ].filter((x): x is string => typeof x === "string")
+    : [];
+  const completeMissing = dialog === "complete"
+    ? [
+        !closureChecks.every(Boolean) && "centang semua butir di atas",
+        completionNeedsNote && note.trim().length < COMPLETION_NOTE_MIN && `isi catatan penyelesaian (minimal ${COMPLETION_NOTE_MIN} karakter)`,
+        link.trim() !== "" && !URL_RE.test(link.trim()) && "perbaiki format tautan (harus diawali https://)",
+        uploading && "tunggu unggahan file selesai",
+      ].filter((x): x is string => typeof x === "string")
+    : [];
 
   const titles: Record<Exclude<Dialog, null>, { title: string; description: string; confirm: string }> = {
     handover: { title: "Pilih Tujuan Penyerahan Hasil", description: "Siapkan hasil dan pesan untuk pemohon, periksa pratinjaunya, lalu kirim. Penyerahan tercatat saat Anda menekan tombol kirim.", confirm: dest === "requester" ? (waNumber ? "Kirim lewat WhatsApp" : "Catat Penyerahan") : dest === "manager" ? "Ajukan QC" : "Pilih tujuan" },
@@ -347,7 +379,7 @@ export function QcFlowActions({
       )}
       {/* Uploader tetap terpasang (agar unggahan berjalan tidak hilang), hanya ditampilkan pada mode unggah. */}
       <div className={attachMode === "upload" ? "" : "hidden"}>
-        <ResultUploader key={uploaderKey} orderId={orderId} maxBytes={maxResultBytes} disabled={busy} onChange={(list, isBusy) => { setUploaded(list); setUploading(isBusy); }} />
+        <ResultUploader key={uploaderKey} orderId={orderId} maxBytes={maxResultBytes} directMaxBytes={driveDirectMaxBytes} disabled={busy} onChange={(list, isBusy, failed) => { setUploaded(list); setUploading(isBusy); setFailedUploads(failed); }} />
         <p className="mt-2 text-xs text-ink-2">File baru tersimpan privat sebagai draf sampai Anda mengonfirmasi. Menyimpan file belum berarti hasil sudah diserahkan.</p>
       </div>
 
@@ -412,14 +444,14 @@ export function QcFlowActions({
           if (a === "withdraw_qc") return <Button key={a} variant="ghost" size="sm" icon={<Undo2 className="size-4" />} onClick={() => open("withdraw_qc")} className="justify-center">{ACTION_LABEL.withdraw_qc}</Button>;
           // Belum ada review: jalur utama adalah Ajukan QC / serahkan ke pemohon; menutup langsung dibuat
           // kurang menonjol dan diberi label jujur agar tidak ditekan karena mengira "sudah selesai".
-          if (!reviewed) return <Button key={a} variant="ghost" size="sm" icon={<CheckCircle2 className="size-4" />} onClick={() => open("complete")} className="justify-center">Selesaikan tanpa review</Button>;
+          if (!reviewed) return <Button key={a} variant="secondary" size="sm" icon={<CheckCircle2 className="size-4" />} onClick={() => open("complete")} className="w-full justify-center border-[#0f766e]! bg-[#e3f3ef]! font-semibold text-[#0b5c55]! hover:bg-[#d2ece6]!">Selesaikan tanpa review</Button>;
           return <Button key={a} variant="secondary" icon={<CheckCircle2 className="size-4" />} onClick={() => open("complete")} className="w-full justify-center">{ACTION_LABEL.complete}</Button>;
         })}
         {!canManager && canRequester && (
           <Button variant="secondary" icon={<Send className="size-4" />} onClick={() => open("handover")} className="w-full justify-center">
             {/* Manager sudah ACC & "Ke Manager" tidak lagi ditawarkan (lihat checkWorkflowAction) — ini
                 giliran PERTAMA meneruskan hasil yang sudah disetujui ke pemohon, bukan "kirim ULANG". */}
-            {qcStatus === "approved" ? "Ajukan ke Pemohon" : "Kirim Ulang ke Pemohon"}
+            {deliveryEmpty ? "Tambahkan File ke Pengiriman" : qcStatus === "approved" ? "Ajukan ke Pemohon" : "Kirim Ulang ke Pemohon"}
           </Button>
         )}
       </div>
@@ -432,6 +464,11 @@ export function QcFlowActions({
         description={t?.description}
         footer={
           <>
+            {[...completeMissing, ...handoverMissing].length > 0 && !busy && (
+              <p className="mr-auto self-center text-[13px] leading-snug text-ink-2" data-testid={dialog === "complete" ? "complete-missing" : "handover-missing"}>
+                Agar tombol aktif: {[...completeMissing, ...handoverMissing].join("; ")}.
+              </p>
+            )}
             <Button variant="secondary" onClick={close} disabled={busy}>Batal</Button>
             <Button onClick={confirm} loading={busy} disabled={!canConfirm} variant={dialog === "request_revision" ? "danger" : "primary"}>{t?.confirm}</Button>
           </>
@@ -545,7 +582,7 @@ export function QcFlowActions({
                     <div className="rounded-xl bg-[#e7f5ec] p-3" data-testid="wa-preview">
                       <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-ink-2"><MessageCircle className="size-3.5" aria-hidden="true" /> Ke {requester.name} · {formatWhatsappDisplay(waNumber)}</p>
                       <Textarea aria-label="Isi pesan WhatsApp" value={message} onChange={(e) => setMessageDraft(e.target.value)} maxLength={1500} disabled={busy} className="min-h-40 bg-white" />
-                      <p className="mt-2 text-[13px] text-ink-2">Anda dapat mengubah pesan. WhatsApp akan terbuka dengan pesan ini; tekan kirim di WhatsApp untuk menyelesaikannya.</p>
+                      <p className="mt-2 text-[13px] text-ink-2">Anda dapat mengubah pesan. WhatsApp akan terbuka dengan pesan ini; tekan kirim di WhatsApp untuk menyelesaikannya.{sendFiles.length > 0 ? " File dikirim sebagai satu tautan ke halaman hasil. Bila ingin melampirkan file langsung, seret berkas aslinya ke percakapan WhatsApp setelah terbuka." : ""}</p>
                     </div>
                   ) : (
                     <Field label="Media penyerahan" htmlFor={`${uid}-ch`} error={fieldError.channel}>
@@ -558,10 +595,19 @@ export function QcFlowActions({
                   <Field label="Catatan penyerahan (internal)" htmlFor={`${uid}-note`} error={fieldError.note} hint="Opsional. Tidak terlihat oleh pemohon.">
                     <Textarea id={`${uid}-note`} value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} disabled={busy} className="min-h-16" />
                   </Field>
+                  {deliveryEmpty && (
+                    <Alert kind="warning">Pengiriman sebelumnya tercatat <strong>tanpa file atau link hasil</strong>, jadi pemohon belum bisa melihat hasilnya. Lampirkan file atau link di bawah untuk melengkapinya.</Alert>
+                  )}
                 </section>
               )}
 
               {dest && resultsBlock}
+              {dest === "requester" && !hasAttachmentNow && !deliveryEmpty && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line p-3 text-sm text-ink" data-testid="send-without-files">
+                  <input type="checkbox" checked={noFilesOk} onChange={(e) => setNoFilesOk(e.target.checked)} disabled={busy} className="mt-0.5 size-4" />
+                  <span>Kirim <strong>tanpa file hasil</strong> (hasilnya sudah dikirim lewat media lain, atau memang tidak ada file). Pemohon tidak akan melihat file apa pun di Riwayatnya.</span>
+                </label>
+              )}
 
             </>
           )}
@@ -588,8 +634,17 @@ export function QcFlowActions({
               )}
               <fieldset className="flex flex-col gap-2 rounded-xl border border-line p-3" disabled={busy}>
                 <legend className="px-1 text-sm font-medium text-ink">Pastikan sebelum menutup pekerjaan ini<span className="ml-0.5 text-bad" aria-hidden="true">*</span></legend>
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-lg bg-accent-soft px-2.5 py-2 text-sm font-semibold text-accent">
+                  <input
+                    type="checkbox"
+                    checked={closureChecks.every(Boolean)}
+                    onChange={(e) => setClosureChecks(CLOSURE_CHECKLIST.map(() => e.target.checked))}
+                    className="size-4"
+                  />
+                  <span>Centang semua</span>
+                </label>
                 {CLOSURE_CHECKLIST.map((item, i) => (
-                  <label key={item} className="flex items-start gap-2.5 text-sm text-ink">
+                  <label key={item} className="flex cursor-pointer items-start gap-2.5 text-sm text-ink">
                     <input
                       type="checkbox"
                       checked={closureChecks[i] ?? false}

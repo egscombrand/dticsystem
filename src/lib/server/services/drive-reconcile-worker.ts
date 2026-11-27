@@ -1,4 +1,6 @@
 import "server-only";
+import { isDriveEnabled, testDriveConnection } from "@/lib/server/drive";
+import { recordAutomaticDriveTest } from "@/lib/server/repositories/drive-settings";
 import { reconcileAllOrdersDriveMetadata } from "@/lib/server/repositories/drive-sync";
 import { updateDriveReconcileWorkerState } from "@/lib/server/services/drive-reconcile-worker-state";
 
@@ -40,6 +42,25 @@ export function startDriveReconcileWorker(env: Record<string, string | undefined
   }, intervalMs);
   timer.unref?.();
   g[GLOBAL_KEY] = timer;
+
+  // Pemeriksaan KONEKSI otomatis (bukan rekonsiliasi): memastikan akses Google Drive tetap hidup tanpa menunggu
+  // ada yang menekan "Uji Koneksi". Hasilnya tampil di Pengaturan → Integrasi Google Drive. Tidak mengirim
+  // pesan ke Telegram (keputusan pengguna); kegagalan hanya dicatat di sistem dan log server.
+  const healthMs = Math.max(60_000, Number(env.DRIVE_HEALTH_INTERVAL_MS ?? 6 * 60 * 60 * 1000) || 6 * 60 * 60 * 1000);
+  const checkConnection = async () => {
+    if (env.DRIVE_HEALTH_CHECK === "off" || !isDriveEnabled(env)) return;
+    try {
+      const r = await testDriveConnection();
+      await recordAutomaticDriveTest(r.ok, r.ok ? `Pemeriksaan otomatis: folder "${r.folderName}" dapat diakses.` : `Pemeriksaan otomatis gagal: ${r.message}`);
+      if (!r.ok) console.warn(`[drive-health] koneksi Google Drive bermasalah: ${r.message}`);
+    } catch (error) {
+      console.error("[drive-health] pemeriksaan gagal", error instanceof Error ? error.name : "unknown");
+    }
+  };
+  const first = setTimeout(() => void checkConnection(), 60_000);
+  first.unref?.();
+  const health = setInterval(() => void checkConnection(), healthMs);
+  health.unref?.();
   updateDriveReconcileWorkerState({ enabled: true, startedAt: new Date().toISOString() });
   console.info(`[drive-reconcile-worker] berjalan setiap ${intervalMs} ms`);
 }

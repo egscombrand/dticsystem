@@ -6,7 +6,7 @@ import { getAttachment } from "@/lib/server/repositories/orders";
 import { storage } from "@/lib/server/storage";
 
 /** Tipe yang aman ditampilkan langsung di browser; lainnya selalu diunduh. */
-const INLINE_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
+const INLINE_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "text/plain"]);
 
 function contentDisposition(kind: "inline" | "attachment", fileName: string) {
   const ascii = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
@@ -26,14 +26,16 @@ export async function GET(request: Request, ctx: RouteContext<"/api/internal/att
       throw new NotFoundError("Dokumen tidak ditemukan.");
     // Byte-nya selalu mengalir lewat server kita (tidak pernah redirect ke Google) — URL/izin Drive tidak
     // pernah terekspos ke klien, dan header keamanan di bawah (CSP, no-store) berlaku sama untuk kedua sumber.
-    const body = attachment.drive_file_id ? await (await driveClient()).downloadFile(attachment.drive_file_id) : attachment.storage_path ? await storage().get(attachment.storage_path) : null;
+    // Salinan sistem diutamakan (cepat, tidak bergantung Drive); Drive hanya bila file tidak punya salinan sistem.
+    const fromStorage = attachment.storage_path ? await storage().get(attachment.storage_path).catch(() => null) : null;
+    const body = fromStorage ?? (attachment.drive_file_id ? await (await driveClient()).downloadFile(attachment.drive_file_id) : null);
     if (!body) throw new NotFoundError("Berkas dokumen tidak ditemukan di penyimpanan.");
 
     const wantsInline = new URL(request.url).searchParams.get("inline") === "1";
     const inline = wantsInline && INLINE_TYPES.has(attachment.mime_type);
     return new Response(body, {
       headers: {
-        "Content-Type": attachment.mime_type,
+        "Content-Type": inline && attachment.mime_type === "text/plain" ? "text/plain; charset=utf-8" : attachment.mime_type,
         "Content-Length": String(attachment.file_size),
         "Content-Disposition": contentDisposition(inline ? "inline" : "attachment", attachment.file_name),
         "X-Content-Type-Options": "nosniff",

@@ -277,10 +277,10 @@ dialog::backdrop {
 }
 
 /* Kotak centang & lingkaran pilihan digambar sendiri (bukan bawaan browser) supaya tampilannya sama di semua
-   browser/mode — sebelumnya bisa tampil sebagai kotak hitam pekat. Specificity 0 via :where, di layer base,
-   sehingga kelas utilitas (size-*, mt-*, accent-*) tetap bisa menimpa. */
+   browser/mode — sebelumnya bisa tampil sebagai kotak hitam pekat. Di layer base dengan specificity di atas reset (preflight)
+   Tailwind — jika tidak, preflight menimpa warna latarnya; kelas utilitas (size-*, mt-*) tetap bisa menimpa. */
 @layer base {
-  :where(input[type="checkbox"], input[type="radio"]) {
+  input[type="checkbox"], input[type="radio"] {
     appearance: none;
     -webkit-appearance: none;
     flex: none;
@@ -295,20 +295,20 @@ dialog::backdrop {
     cursor: pointer;
     transition: background-color 120ms, border-color 120ms;
   }
-  :where(input[type="checkbox"]) { border-radius: 4px; }
-  :where(input[type="radio"]) { border-radius: 9999px; }
-  :where(input[type="checkbox"]:checked) {
+  input[type="checkbox"] { border-radius: 4px; }
+  input[type="radio"] { border-radius: 9999px; }
+  input[type="checkbox"]:checked {
     border-color: #0f766e;
     background-color: #0f766e;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-6.5'/%3E%3C/svg%3E");
   }
-  :where(input[type="radio"]:checked) {
+  input[type="radio"]:checked {
     border-color: #0f766e;
     background-color: #fff;
     background-image: radial-gradient(circle, #0f766e 0 45%, transparent 50%);
   }
-  :where(input[type="checkbox"], input[type="radio"]):focus-visible { outline: 2px solid rgba(16, 185, 129, 0.5); outline-offset: 2px; }
-  :where(input[type="checkbox"], input[type="radio"]):disabled { opacity: 0.5; cursor: not-allowed; }
+  input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outline: 2px solid rgba(16, 185, 129, 0.5); outline-offset: 2px; }
+  input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 
 /* Bar kemajuan murni CSS: harus jalan SEBELUM hidrasi (fallback Suspense dikirim sebagai HTML saat server

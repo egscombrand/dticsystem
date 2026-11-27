@@ -25,8 +25,10 @@ export function LoadingHint({ label }: { label: string }) {
 
   const Icon = STAGE_ICON[stage];
   return (
+    // Seluruh lapisan (termasuk kartu) TIDAK menangkap klik — pengguna tetap bisa menutup menu/berpindah halaman
+    // selama memuat. Hanya tombol "Muat ulang halaman" yang dapat diklik.
     <div className="pointer-events-none fixed inset-0 z-[90] flex items-center justify-center bg-ink/20 p-4 backdrop-blur-[2px]">
-      <div role="status" data-testid="loading-hint" data-stage={stage} className="dtic-loader-card pointer-events-auto w-full max-w-md">
+      <div role="status" data-testid="loading-hint" data-stage={stage} className="dtic-loader-card w-full max-w-md">
         <div className="relative flex flex-col items-center gap-5 overflow-hidden rounded-[14.5px] bg-surface px-6 pt-9 pb-10 text-center sm:px-8">
           <span className="dtic-orbit dtic-orbit--lg" aria-hidden="true">
             <span className="dtic-orbit__pulse" />
@@ -47,7 +49,7 @@ export function LoadingHint({ label }: { label: string }) {
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="mt-5 inline-flex h-10 items-center gap-2 rounded-lg border border-line-strong bg-surface px-4 text-sm font-medium text-ink transition-colors hover:bg-subtle focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none"
+                className="pointer-events-auto mt-5 inline-flex h-10 items-center gap-2 rounded-lg border border-line-strong bg-surface px-4 text-sm font-medium text-ink transition-colors hover:bg-subtle focus-visible:ring-2 focus-visible:ring-accent/40 focus-visible:outline-none"
               >
                 <RotateCw className="size-4" aria-hidden="true" /> Muat ulang halaman
               </button>

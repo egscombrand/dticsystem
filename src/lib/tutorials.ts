@@ -363,8 +363,8 @@ export const TUTORIALS: Tutorial[] = [
       },
       {
         title: "Setujui Hasil, Minta Revisi, atau Minta File/Akses",
-        body: "'Setujui Hasil' meneruskan pekerjaan ke Pemohon untuk konfirmasi. 'Minta Revisi' mengembalikannya ke PIC sebagai 'Perlu Revisi Internal' (instruksi revisi wajib diisi). 'Minta File/Akses' mengembalikan ke 'Sedang Dikerjakan' tanpa keputusan kualitas, jika hasil belum dapat diperiksa (misalnya file/akses belum lengkap).",
-        target: { page: "/dtic/orders/*", selector: '[data-testid="qc-actions"]' },
+        body: "Tombol keputusan muncul di panel 'Langkah berikutnya' ini saat hasil sedang menunggu pemeriksaan. 'Setujui Hasil' meneruskan pekerjaan ke Pemohon untuk konfirmasi. 'Minta Revisi' mengembalikannya ke PIC sebagai 'Perlu Revisi Internal' (instruksi revisi wajib diisi). 'Minta File/Akses' mengembalikan ke 'Sedang Dikerjakan' tanpa keputusan kualitas, jika hasil belum dapat diperiksa (misalnya file/akses belum lengkap).",
+        target: { page: "/dtic/orders/*", selector: '[data-testid="next-step"]' },
       },
     ],
   },
@@ -615,8 +615,8 @@ export const TUTORIALS: Tutorial[] = [
       },
       {
         title: "Mengunggah dan mengajukan QC",
-        body: "Masih di halaman detail yang sama: tombol di sini membuka dialog untuk memilih file hasil (yang sudah diunggah atau mengunggah baru) lalu mengajukannya untuk QC. Setelah diajukan, status berubah menjadi 'Menunggu QC Manager' — Anda akan melihat hasil keputusannya (disetujui/revisi) di status dan riwayat aktivitas pekerjaan ini.",
-        target: { page: "/dtic/orders/*", selector: '[data-testid="qc-actions"]' },
+        body: "Masih di halaman detail yang sama, di panel 'Langkah berikutnya': setelah pekerjaan mulai dikerjakan, tombol 'Ajukan QC' muncul di sini dan membuka dialog untuk memilih file hasil (yang sudah diunggah atau mengunggah baru) lalu mengajukannya untuk QC. Setelah diajukan, status berubah menjadi 'Menunggu QC Manager' — Anda akan melihat hasil keputusannya (disetujui/revisi) di status dan riwayat aktivitas pekerjaan ini.",
+        target: { page: "/dtic/orders/*", selector: '[data-testid="next-step"]' },
       },
       {
         title: "Jika unggahan gagal",
@@ -648,7 +648,7 @@ export const TUTORIALS: Tutorial[] = [
       {
         title: "Mengajukan ulang setelah revisi",
         body: "Setelah memperbaiki dan mengunggah versi baru di bagian 'Hasil pekerjaan', ajukan ulang untuk QC lewat tombol yang sama seperti pengajuan pertama kali. Versi sebelumnya tetap tersimpan di riwayat — tidak ditimpa — supaya Manager dapat membandingkan bila perlu.",
-        target: { page: "/dtic/orders/*", selector: '[data-testid="qc-actions"]' },
+        target: { page: "/dtic/orders/*", selector: '[data-testid="next-step"]' },
       },
       {
         title: "Setelah hasil disetujui",

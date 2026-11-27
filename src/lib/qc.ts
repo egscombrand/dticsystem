@@ -104,7 +104,21 @@ export function deriveRequesterDecision(events: RequesterEvent[]): RequesterDeci
   return feedbackAfter.needsRevision === false ? "approved" : "revision_requested";
 }
 
-export type QcContext = { status: OrderStatus; qcStatus: QcStatus; requesterDecision: RequesterDecision };
+export type QcContext = {
+  status: OrderStatus;
+  qcStatus: QcStatus;
+  requesterDecision: RequesterDecision;
+  /** Pengiriman terakhir ke pemohon tercatat TANPA file/link hasil — boleh dilengkapi sebelum pemohon memutuskan. */
+  lastDeliveryEmpty?: boolean;
+};
+
+/** Pengiriman terakhir ke pemohon (delivery_recorded) tidak memuat file, link hasil, maupun tautan. Murni dari riwayat. */
+export function lastDeliveryIsEmpty(events: { kind: WorkflowEventKind; at: string; link?: string | null; detail?: Record<string, unknown> | null }[]): boolean {
+  const last = events.filter((e) => e.kind === "delivery_recorded").sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).at(-1);
+  if (!last) return false;
+  const arr = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+  return arr(last.detail?.resultFileIds) === 0 && arr(last.detail?.resultLinkIds) === 0 && !last.link;
+}
 /** isPublicRequester = pemohon sendiri lewat Riwayat Request publik (tanpa akun) — HANYA pernah relevan
  *  untuk action "record_feedback" (lihat checkWorkflowAction); role di sini tidak dipakai untuk jalur itu. */
 export type QcActor = { role: Role; isAssignee: boolean; isPublicRequester?: boolean };
@@ -182,7 +196,7 @@ export function completionNeedsNote(ctx: QcContext): boolean {
   return ctx.requesterDecision !== "approved";
 }
 
-export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcContext; actor: QcActor; note?: string | null; confirmSent?: boolean }): ActionCheck {
+export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcContext; actor: QcActor; note?: string | null; confirmSent?: boolean; /** Hanya record_delivery: permintaan ini membawa file/link hasil. */ hasAttachments?: boolean }): ActionCheck {
   const { action, ctx, actor } = input;
   const note = input.note?.trim() ?? "";
   if (ctx.status === "completed" || ctx.status === "cancelled") return { ok: false, status: 409, message: "Pekerjaan sudah selesai atau dibatalkan." };
@@ -226,7 +240,10 @@ export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcCont
       // pemohon menyetujui atau meminta revisi. Pemohon SUDAH menyetujui — tidak relevan lagi, lanjut ke
       // penyelesaian. Ini pengecekan NYATA dari riwayat peristiwa, bukan sekadar status order yang tidak
       // berubah saat pengiriman dicatat (lihat deriveRequesterDecision).
-      if (ctx.requesterDecision === "awaiting") return { ok: false, status: 409, message: "Hasil sudah diajukan kepada pemohon dan sedang menunggu keputusan. Tidak dapat mengajukan lagi sebelum ada keputusan." };
+      // Pengecualian: pengiriman sebelumnya KOSONG (tanpa file/link) boleh dilengkapi — tetapi hanya dengan membawa file/link.
+      if (ctx.requesterDecision === "awaiting" && !(ctx.lastDeliveryEmpty && input.hasAttachments !== false)) {
+        return { ok: false, status: 409, message: ctx.lastDeliveryEmpty ? "Pengiriman sebelumnya tidak memuat file. Lampirkan file atau link hasil untuk melengkapinya." : "Hasil sudah diajukan kepada pemohon dan sedang menunggu keputusan. Tidak dapat mengajukan lagi sebelum ada keputusan." };
+      }
       if (ctx.requesterDecision === "approved") return { ok: false, status: 409, message: "Pemohon sudah menyetujui hasil ini. Lanjutkan ke Selesaikan Pekerjaan, bukan mengajukan lagi." };
       if (input.confirmSent !== true) return { ok: false, status: 422, message: "Konfirmasi bahwa hasil benar-benar sudah dikirim kepada pemohon.", field: "confirmSent" };
       return { ok: true };

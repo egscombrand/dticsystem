@@ -13,3 +13,13 @@ export function resultMaxFileBytes(): number {
   const mb = Number.isFinite(raw) && raw > 0 ? Math.min(raw, 200) : process.env.VERCEL ? 4 : 25;
   return Math.floor(mb * 1024 * 1024);
 }
+
+/**
+ * Batas file hasil yang diunggah LANGSUNG dari browser ke Google Drive (sesi resumable) — tidak melewati fungsi
+ * serverless, jadi tidak terkena batas body ±4,5 MB Vercel. Hanya berlaku bila integrasi Drive aktif.
+ */
+export function resultDriveMaxBytes(): number {
+  const raw = Number(process.env.RESULT_DRIVE_MAX_MB);
+  const mb = Number.isFinite(raw) && raw > 0 ? Math.min(raw, 5000) : 500;
+  return Math.floor(mb * 1024 * 1024);
+}
