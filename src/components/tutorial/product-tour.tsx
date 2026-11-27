@@ -77,6 +77,14 @@ function computePlacement(rect: Rect, panelW: number, panelH: number): Placement
     left = clampX(centerX);
     arrow = null;
   }
+  // Panel SELALU di dalam viewport — termasuk saat target (sementara) di luar layar, mis. halaman panjang yang
+  // belum selesai digulir. Tanpa ini panel ikut keluar layar dan tombol Berikutnya tidak bisa ditekan (temuan
+  // E2E pada halaman detail yang panjang). Bila penjepitan menggeser panel, panah tidak lagi menunjuk ke target.
+  const clampedTop = clampY(top);
+  const clampedLeft = clampX(left);
+  if (clampedTop !== top || clampedLeft !== left) arrow = null;
+  top = clampedTop;
+  left = clampedLeft;
   const arrowOffset = Math.min(Math.max(16, rect.left + rect.width / 2 - left - 6), panelW - 28);
   return { top, left, arrow, arrowOffset };
 }

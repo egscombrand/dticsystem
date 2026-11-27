@@ -23,8 +23,8 @@ export async function POST(request: Request) {
     assertSameOrigin(request, { requireCustomHeader: true });
     const parsed = userCreateSchema.safeParse(await readJson(request));
     if (!parsed.success) throw new AppError("Periksa kembali isian akun.", 422, toFieldErrors(parsed.error));
-    const { password, fullName, email, role, memberId } = parsed.data;
-    const id = await createUser({ fullName, email, role, memberId, password }, auth.session.userId);
+    const { password, fullName, email, role, memberId, whatsapp } = parsed.data;
+    const id = await createUser({ fullName, email, role, memberId, whatsapp, password }, auth.session.userId);
     return json({ ok: true, id }, 201);
   } catch (error) {
     return errorResponse(error, "POST users");

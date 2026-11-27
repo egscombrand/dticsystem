@@ -35,10 +35,11 @@ export function latestHandover(events: Ev[]): LatestHandover | null {
   return null;
 }
 
-export function finalResultStatus(input: { status: OrderStatus; qcStatus: QcStatus; requesterDecision: RequesterDecision }): { label: string; tone: StatusTone } {
+export function finalResultStatus(input: { status: OrderStatus; qcStatus: QcStatus; requesterDecision: RequesterDecision; /** Persetujuan terakhir tercatat via WhatsApp (dicatat PIC). */ approvedViaWhatsapp?: boolean }): { label: string; tone: StatusTone } {
+  const via = input.approvedViaWhatsapp ? " via WhatsApp" : "";
   if (input.status === "cancelled") return { label: "Pekerjaan dibatalkan", tone: "muted" };
-  if (input.status === "completed") return input.requesterDecision === "approved" ? { label: "Selesai · disetujui pemohon", tone: "success" } : { label: "Pekerjaan selesai", tone: "success" };
-  if (input.requesterDecision === "approved") return { label: "Disetujui pemohon", tone: "success" };
+  if (input.status === "completed") return input.requesterDecision === "approved" ? { label: `Selesai · disetujui pemohon${via}`, tone: "success" } : { label: "Pekerjaan selesai", tone: "success" };
+  if (input.requesterDecision === "approved") return { label: `Disetujui pemohon${via}`, tone: "success" };
   if (input.requesterDecision === "awaiting") return { label: "Menunggu tanggapan pemohon", tone: "info" };
   if (input.requesterDecision === "revision_requested") return { label: "Pemohon meminta revisi", tone: "warning" };
   if (input.qcStatus === "pending") return { label: "Menunggu pemeriksaan Manager", tone: "violet" };

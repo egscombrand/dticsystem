@@ -75,12 +75,14 @@ export async function displaySnapshot(scope: OrderScope, now: Date): Promise<Dis
   const active = await db<Row[]>`
     ${SELECT(db)}
     where o.status in ('submitted', 'assigned', 'in_progress', 'pending_confirmation', 'internal_revision', 'awaiting_requester', 'on_hold')
+      and not o.is_test -- data uji tidak pernah tampil di layar display
     ${scope ? (scope.memberId ? db`and exists (select 1 from order_assignments sa where sa.order_id = o.id and sa.member_id = ${scope.memberId})` : db`and false`) : db``}
     order by o.deadline_at asc
     limit 400`;
   const recentDone = await db<Row[]>`
     ${SELECT(db)}
     where o.status = 'completed'
+      and not o.is_test
     ${scope ? (scope.memberId ? db`and exists (select 1 from order_assignments sa where sa.order_id = o.id and sa.member_id = ${scope.memberId})` : db`and false`) : db``}
     order by o.completed_at desc nulls last
     limit ${RECENT_DONE}`;

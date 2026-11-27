@@ -1,18 +1,21 @@
 "use client";
 
-import { CheckCircle2, Copy, FileUp, FolderOpen, KeyRound, Link2, MessageCircle, MessageSquareReply, Paperclip, Plus, Send, ShieldCheck, Undo2, UserCheck, Users } from "lucide-react";
+import { BellRing, CheckCircle2, ExternalLink, Copy, FileUp, FolderOpen, KeyRound, Link2, MessageCircle, MessageSquareReply, Paperclip, Plus, Send, ShieldCheck, Undo2, UserCheck, Users } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import { Modal } from "@/components/ui/modal";
 import { ApiError, internalRequest } from "@/lib/client/api";
-import { ACTION_LABEL, COMPLETION_NOTE_MIN, EXTERNAL_NOTE_MIN, HANDOVER_CHANNEL_LABEL, HANDOVER_CHANNELS, QC_STATUS_LABEL, SELECTABLE_HANDOVER_CHANNELS, type DeliveryStage, type HandoverChannel, type QcStatus, type WorkflowAction } from "@/lib/qc";
+import { ACTION_LABEL, HANDOVER_BUTTON_LABEL, FINAL_NO_FILE_REASON_MIN, COMPLETION_NOTE_MIN, EXTERNAL_NOTE_MIN, HANDOVER_CHANNEL_LABEL, HANDOVER_CHANNELS, QC_STATUS_LABEL, SELECTABLE_HANDOVER_CHANNELS, type DeliveryStage, type HandoverChannel, type QcStatus, type WorkflowAction } from "@/lib/qc";
 import { formatWhatsappDisplay, whatsappLink } from "@/lib/whatsapp";
 import { formatFileSize } from "@/lib/files";
 import { ResultUploader, type UploadedResult } from "@/components/orders/result-uploader";
+import { WaEvidencePicker } from "@/components/orders/wa-evidence-picker";
+import { formatDateTime } from "@/lib/dates";
+import { composeHandoverMessage, composeManagerQcMessage, composeReminderMessage, versionLabel, type DeliveryPurpose } from "@/lib/wa-correction";
 
 export type ExistingResult = { id: string; fileName: string; fileSize: number; statusLabel: string };
 export type ExistingLink = { id: string; title: string; url: string };
@@ -64,6 +67,12 @@ export function QcFlowActions({
   defaultResultIds,
   resultLinks,
   defaultResultLinkIds,
+  deliveryCount = 0,
+  reminder = null,
+  managerContacts = [],
+  qcNote = null,
+  appUrl = "",
+  fileReported = false,
 }: {
   orderId: string;
   orderTitle: string;
@@ -89,6 +98,18 @@ export function QcFlowActions({
   /** Link hasil (website/repo/hosting) — pelengkap atau pengganti file untuk hasil yang bukan dokumen. */
   resultLinks: ExistingLink[];
   defaultResultLinkIds: string[];
+  /** Jumlah pengiriman ke pemohon yang sudah tercatat — kiriman berikutnya = versi deliveryCount + 1. */
+  deliveryCount?: number;
+  /** Kiriman terakhir belum ditanggapi pemohon selama ≥ 2 hari kerja: tampilkan "Ingatkan via WA". */
+  reminder?: { sentAt: string; version: number; purpose: DeliveryPurpose } | null;
+  /** Manager aktif yang punya nomor WhatsApp — tombol "Kabari via WA" saat QC menunggu pemeriksaan. */
+  managerContacts?: { name: string; whatsapp: string }[];
+  /** Catatan pengajuan QC terakhir (ikut di pesan ke Manager). */
+  qcNote?: string | null;
+  /** Domain resmi aplikasi (DTIC_APP_URL) untuk tautan di pesan WA; kosong = domain yang sedang dibuka. */
+  appUrl?: string;
+  /** Pemohon melaporkan file kiriman terakhir tidak bisa dibuka — kirim ulang dengan file. */
+  fileReported?: boolean;
 }) {
   const router = useRouter();
   const uid = useId();
@@ -98,16 +119,31 @@ export function QcFlowActions({
   const [error, setError] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<Record<string, string>>({});
   const [flash, setFlash] = useState<string | null>(null);
+  // Setelah kirim ke pemohon: tautan untuk memastikan sendiri apa yang dilihat pemohon di Riwayat.
+  const [flashLink, setFlashLink] = useState<string | null>(null);
 
   const [dest, setDest] = useState<Destination | null>(null);
   const [note, setNote] = useState("");
   const [link, setLink] = useState("");
   const [messageDraft, setMessageDraft] = useState<string | null>(null);
+  // Isi pesan susunan sistem saat PIC mulai mengedit — bila daftar file/versi berubah setelahnya, pesan editan
+  // tidak lagi cocok dengan yang benar-benar dicatat (lihat draftStale).
+  const [draftBase, setDraftBase] = useState<string | null>(null);
   const [closingDraft, setClosingDraft] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [origin, setOrigin] = useState("");
   const [handedAt, setHandedAt] = useState("");
   const [needsRevision, setNeedsRevision] = useState<boolean | null>(null);
+  // Alur Koreksi via WA: tujuan kiriman (draf minta koreksi / hasil final) + pertanyaan untuk pemohon.
+  const [purpose, setPurpose] = useState<DeliveryPurpose>("correction");
+  const [question, setQuestion] = useState("");
+  // Catat balasan pemohon: dari WhatsApp (default bila nomor ada) atau media lain, + screenshot bukti.
+  const [replySource, setReplySource] = useState<"whatsapp" | "other">("whatsapp");
+  const [evidenceIds, setEvidenceIds] = useState<string[]>([]);
+  const [evidenceBusy, setEvidenceBusy] = useState(false);
+  const [evidenceFailed, setEvidenceFailed] = useState(0);
+  const [evidenceKey, setEvidenceKey] = useState(0);
+  const onEvidence = useCallback((ids: string[], isBusy: boolean, failed: number) => { setEvidenceIds(ids); setEvidenceBusy(isBusy); setEvidenceFailed(failed); }, []);
   // Checklist penyelesaian (dialog "complete") — SEMUA harus dicentang sebelum pekerjaan benar-benar
   // ditutup, supaya PIC tidak menutup hanya karena QC sudah disetujui (lihat CLOSURE_CHECKLIST di bawah).
   const [closureChecks, setClosureChecks] = useState<boolean[]>(() => CLOSURE_CHECKLIST.map(() => false));
@@ -159,22 +195,31 @@ export function QcFlowActions({
   const canManager = actions.includes("submit_qc");
   const canRequester = actions.includes("record_delivery");
 
-  /** Tahap hasil ditentukan sistem dari status QC — PIC tidak perlu memilih. */
-  const stage: DeliveryStage = qcStatus === "approved" ? "final" : qcStatus === "revision" ? "revision" : "draft";
+  /** Ke Manager: tahap dari status QC. Ke pemohon: dari pilihan PIC (hasil final / draf minta koreksi). */
+  const qcStage: DeliveryStage = qcStatus === "approved" ? "final" : qcStatus === "revision" ? "revision" : "draft";
+  const stage: DeliveryStage = dest === "requester" ? (purpose === "final" ? "final" : qcStage === "final" ? "draft" : qcStage) : qcStage;
+  const nextVersion = deliveryCount + 1;
   const waNumber = requester.whatsapp;
   /** File yang ikut diserahkan — tautan unduhnya disisipkan ke pesan (WhatsApp tidak bisa melampirkan file dari tautan). */
   const sendFiles: { id: string; fileName: string }[] =
     attachMode === "existing" ? existingResults.filter((r) => picked.has(r.id)) : attachMode === "upload" ? uploaded : [];
-  const defaultMessage = [
-    `Halo ${requester.name}, hasil pekerjaan "${orderTitle}" (${orderNumber}) sudah siap.`,
-    // SATU tautan ke "File & Hasil": semua file (pratinjau + unduh), Review Center, dan tombol tanggapan ada di sana.
-    ...(sendFiles.length > 0 ? [[`Berisi ${sendFiles.length} file:`, ...sendFiles.map((f) => `• ${f.fileName}`)].join("\n")] : []),
-    ...(links.some((l) => pickedLinks.has(l.id)) ? [["Tautan hasil:", ...links.filter((l) => pickedLinks.has(l.id)).map((l) => `• ${l.title}: ${l.url}`)].join("\n")] : []),
-    ...(origin ? [`Lihat hasil dan beri tanggapan di: ${origin}/riwayat?order=${encodeURIComponent(orderNumber)}&tab=files`] : []),
-    "Silakan diperiksa. Bila ada masukan atau revisi, kabari kami lewat riwayat pengajuan atau balas pesan ini. Terima kasih.",
-    `— ${senderName}, Tim DTIC`,
-  ].join("\n\n");
+  // SATU tautan ke "File & Hasil": semua file (pratinjau + unduh), Review Center, dan tombol tanggapan ada di sana.
+  const baseUrl = appUrl || origin;
+  const reviewUrl = baseUrl ? `${baseUrl}/riwayat?order=${encodeURIComponent(orderNumber)}&tab=files` : "";
+  const defaultMessage = composeHandoverMessage({
+    requesterName: requester.name,
+    senderName,
+    title: orderTitle,
+    orderNumber,
+    purpose,
+    version: nextVersion,
+    question,
+    fileNames: sendFiles.map((f) => f.fileName),
+    links: links.filter((l) => pickedLinks.has(l.id)).map((l) => ({ title: l.title, url: l.url })),
+    reviewUrl,
+  });
   const message = messageDraft ?? defaultMessage;
+  const draftStale = messageDraft !== null && draftBase !== null && draftBase !== defaultMessage;
   const defaultClosing = [
     `Halo ${requester.name}, pekerjaan "${orderTitle}" (${orderNumber}) sudah kami selesaikan.`,
     "Terima kasih atas kerja samanya. Bila masih ada yang dibutuhkan, silakan ajukan request baru atau hubungi kami kembali.",
@@ -201,14 +246,23 @@ export function QcFlowActions({
     setFieldError({});
     setClosureChecks(CLOSURE_CHECKLIST.map(() => false));
     setFlash(null);
+    setFlashLink(null);
     setNote("");
     setLink(next === "complete" || (next === "handover" && canManager) ? (lastLink ?? "") : "");
     setMessageDraft(null);
+    setDraftBase(null);
     setClosingDraft(null);
     setCopied(false);
     setOrigin(window.location.origin);
     setHandedAt("");
     setNeedsRevision(null);
+    setPurpose(qcStatus === "approved" ? "final" : "correction");
+    setQuestion("");
+    setReplySource(waNumber ? "whatsapp" : "other");
+    setEvidenceIds([]);
+    setEvidenceBusy(false);
+    setEvidenceFailed(0);
+    setEvidenceKey((k) => k + 1);
     setUploaded([]);
     setUploading(false);
     setFailedUploads(0);
@@ -231,20 +285,52 @@ export function QcFlowActions({
     setDialog(next);
   }
 
+  /** Pengingat: WA dibuka DI DALAM klik (tidak diblokir popup), lalu dicatat sebagai "WhatsApp dibuka · pengingat". */
+  function sendReminder(number: string, r: { version: number; purpose: DeliveryPurpose }) {
+    const text = composeReminderMessage({ requesterName: requester.name, senderName, title: orderTitle, orderNumber, purpose: r.purpose, version: r.version, reviewUrl: `${appUrl || window.location.origin}/riwayat?order=${encodeURIComponent(orderNumber)}&tab=files` });
+    window.open(`${whatsappLink(number)}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    void internalRequest(`/api/internal/orders/${orderId}/whatsapp-log`, "POST", { template: "review_reminder", edited: false, requestKey: crypto.randomUUID() })
+      .then(() => { setFlash("Pengingat dibuka di WhatsApp dan tercatat di alur koreksi."); router.refresh(); })
+      .catch(() => {});
+  }
+
+  /** Kabari Manager via WA (dibuka DI DALAM klik). Keputusan QC tetap diklik Manager di aplikasi. */
+  function notifyManager(m: { name: string; whatsapp: string }) {
+    const text = composeManagerQcMessage({ managerName: m.name, senderName, title: orderTitle, orderNumber, orderUrl: `${appUrl || window.location.origin}/dtic/orders/${orderId}`, note: qcNote });
+    window.open(`${whatsappLink(m.whatsapp)}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+  }
+
   function close() {
     if (!busy) setDialog(null);
   }
 
-  /** WhatsApp dibuka SEKARANG (di dalam klik) agar tidak diblokir popup, lalu penyerahan dicatat. */
-  function confirm() {
+  /**
+   * Kirim ke pemohon: pengiriman DICATAT DULU, baru WhatsApp diarahkan. Sebelumnya WA dibuka lebih dulu — bila
+   * pencatatan gagal (koneksi, file tidak valid, status sudah berubah), pemohon tetap menerima tautan Riwayat yang
+   * tidak berisi apa pun. Tab kosong dibuka DI DALAM klik (tidak diblokir popup), lalu diarahkan ke WA setelah
+   * berhasil, atau ditutup bila gagal.
+   */
+  async function confirm() {
     if (dialog === "handover" && dest === "requester" && waNumber) {
-      window.open(`${whatsappLink(waNumber)}?text=${encodeURIComponent(message.trim())}`, "_blank", "noopener,noreferrer");
+      const url = `${whatsappLink(waNumber)}?text=${encodeURIComponent(message.trim())}`;
+      const tab = window.open("about:blank", "_blank");
+      const ok = await submit();
+      if (ok) {
+        if (tab) {
+          tab.opener = null;
+          tab.location.href = url;
+        } else window.open(url, "_blank", "noopener,noreferrer");
+      } else {
+        tab?.close();
+        setError((prev) => `${prev ?? "Pengiriman belum tercatat."} WhatsApp tidak dibuka supaya pemohon tidak menerima tautan yang belum berisi hasil.`);
+      }
+      return;
     }
     void submit();
   }
 
-  async function submit() {
-    if (!dialog) return;
+  async function submit(): Promise<boolean> {
+    if (!dialog) return false;
     setBusy(true);
     setError(null);
     setFieldError({});
@@ -257,11 +343,11 @@ export function QcFlowActions({
           ? resultIds.length > 0 || linkIds.length > 0
             ? { action: "submit_qc", method: "in_app", resultFileIds: resultIds, resultLinkIds: linkIds, handedAt: wibToIso(handedAt), ...common }
             : { action: "submit_qc", method: "external", channel: channel || undefined, recipient: recipient.trim() || undefined, handedAt: wibToIso(handedAt), ...common }
-          : { action: "record_delivery", confirmSent: true, channel: waNumber ? "whatsapp" : channel || undefined, resultFileIds: resultIds, resultLinkIds: linkIds, ...common };
-      done = dest === "manager" ? "Hasil diajukan ke Manager untuk diperiksa." : "Penyerahan ke pemohon tercatat.";
+          : { action: "record_delivery", confirmSent: true, channel: waNumber ? "whatsapp" : channel || undefined, resultFileIds: resultIds, resultLinkIds: linkIds, question: question.trim() || undefined, ...common };
+      done = dest === "manager" ? `Hasil diajukan ke Manager untuk diperiksa.${managerContacts.length > 0 ? " Kabari Manager lewat tombol WhatsApp di bawah agar segera diperiksa." : ""}` : `${versionLabel(purpose, nextVersion)} tercatat dikirim ke pemohon.`;
     } else if (dialog === "record_feedback") {
-      body = { action: dialog, needsRevision, note: note.trim() };
-      done = "Masukan pemohon tercatat.";
+      body = { action: dialog, needsRevision, note: note.trim(), source: replySource, evidenceFileIds: evidenceIds };
+      done = needsRevision ? "Koreksi pemohon tercatat. Tekan Perbaiki Hasil untuk mulai merevisi." : replySource === "whatsapp" ? "Persetujuan pemohon via WhatsApp tercatat." : "Persetujuan pemohon tercatat.";
     } else if (dialog === "complete") {
       body = { action: dialog, note: note.trim() || undefined, link: link.trim() || undefined, resultFileIds: resultIds, resultLinkIds: linkIds };
       done = "Pekerjaan diselesaikan.";
@@ -273,18 +359,24 @@ export function QcFlowActions({
       await internalRequest(`/api/internal/orders/${orderId}/workflow`, "POST", { ...body, requestKey: keyRef.current });
       setDialog(null);
       setFlash(done);
+      setFlashLink(dialog === "handover" && dest === "requester" && reviewUrl ? reviewUrl : null);
       router.refresh();
+      return true;
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
         if (err.fieldErrors) setFieldError(err.fieldErrors as Record<string, string>);
       } else setError("Permintaan belum tersimpan. Coba lagi; catatan tidak akan tergandakan.");
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
   const hasAttachmentNow = resultIds.length > 0 || linkIds.length > 0;
+  // Hasil FINAL tanpa file/link: alasan wajib (aturan yang sama diperiksa server, lihat checkWorkflowAction).
+  const finalWithoutFiles = dest === "requester" && purpose === "final" && !hasAttachmentNow && link.trim() === "";
+  const finalNeedsReason = finalWithoutFiles && note.trim().length < FINAL_NO_FILE_REASON_MIN;
   const canConfirm = (() => {
     if (busy || !dialog || uploading) return false;
     const linkOk = link.trim() === "" || URL_RE.test(link.trim());
@@ -297,11 +389,11 @@ export function QcFlowActions({
         // keduanya → keterangan penyerahan di luar aplikasi wajib.
         return resultIds.length > 0 || linkIds.length > 0 || (channel !== "" && note.trim().length >= EXTERNAL_NOTE_MIN);
       }
-      if (dest === "requester") return linkOk && (!waNumber || message.trim().length > 0) && (hasAttachmentNow || (!deliveryEmpty && noFilesOk));
+      if (dest === "requester") return linkOk && (!waNumber || message.trim().length > 0) && !draftStale && (hasAttachmentNow || (!deliveryEmpty && noFilesOk && !finalNeedsReason));
       return false;
     }
     if (dialog === "request_revision" || dialog === "request_access") return note.trim().length > 0;
-    if (dialog === "record_feedback") return needsRevision !== null && note.trim().length > 0;
+    if (dialog === "record_feedback") return needsRevision !== null && note.trim().length > 0 && !evidenceBusy && evidenceFailed === 0;
     if (dialog === "complete") return (!completionNeedsNote || note.trim().length >= COMPLETION_NOTE_MIN) && linkOk && closureChecks.every(Boolean);
     return true;
   })();
@@ -312,6 +404,8 @@ export function QcFlowActions({
         failedUploads > 0 && `${failedUploads} file gagal diunggah (hapus atau coba lagi)`,
         uploading && "tunggu unggahan file selesai",
         dest === "requester" && !hasAttachmentNow && (deliveryEmpty ? "lampirkan file atau link hasil" : !noFilesOk && 'lampirkan file/link, atau centang "Kirim tanpa file hasil"'),
+        dest === "requester" && draftStale && "sesuaikan pesan WhatsApp dengan file yang dipilih",
+        dest === "requester" && noFilesOk && finalNeedsReason && `tulis alasan hasil final tanpa file (minimal ${FINAL_NO_FILE_REASON_MIN} karakter)`,
       ].filter((x): x is string => typeof x === "string")
     : [];
   const completeMissing = dialog === "complete"
@@ -324,12 +418,12 @@ export function QcFlowActions({
     : [];
 
   const titles: Record<Exclude<Dialog, null>, { title: string; description: string; confirm: string }> = {
-    handover: { title: "Pilih Tujuan Penyerahan Hasil", description: "Siapkan hasil dan pesan untuk pemohon, periksa pratinjaunya, lalu kirim. Penyerahan tercatat saat Anda menekan tombol kirim.", confirm: dest === "requester" ? (waNumber ? "Kirim lewat WhatsApp" : "Catat Penyerahan") : dest === "manager" ? "Ajukan QC" : "Pilih tujuan" },
+    handover: { title: "Pilih Tujuan Penyerahan Hasil", description: "Upload file hasil, lalu pilih tujuannya: Manager untuk QC (opsional) atau langsung ke pemohon. Penyerahan tercatat saat Anda menekan tombol kirim/ajukan.", confirm: dest === "requester" ? (waNumber ? "Kirim lewat WhatsApp" : "Catat Penyerahan") : dest === "manager" ? "Ajukan QC" : "Pilih tujuan" },
     withdraw_qc: { title: "Tarik pengajuan QC?", description: "Pengajuan dibatalkan dan pekerjaan kembali ke Sedang Dikerjakan. Riwayat pengajuan tetap tersimpan.", confirm: "Tarik Pengajuan" },
     approve_qc: { title: "Setujui hasil?", description: "Persetujuan tercatat atas nama Anda. PIC dapat melanjutkan pengiriman ke pemohon atau menyelesaikan pekerjaan.", confirm: "Ya, Setujui" },
     request_access: { title: "Minta file atau akses", description: "Gunakan bila hasil belum dapat diperiksa (file belum diterima atau tidak bisa dibuka). Pengajuan dikembalikan ke PIC tanpa keputusan atas hasil.", confirm: "Kirim Permintaan" },
     request_revision: { title: "Minta revisi", description: "Tulis apa yang perlu diperbaiki agar PIC tidak perlu menebak. Pekerjaan kembali ke PIC.", confirm: "Kirim Permintaan Revisi" },
-    record_feedback: { title: "Catat masukan pemohon", description: "Ringkas tanggapan pemohon (mis. dari WhatsApp). Tanpa pencatatan, sistem tidak menganggap pemohon menyetujui hasil. Memilih \"Tidak ada revisi\" belum otomatis menyelesaikan pekerjaan — lanjutkan ke Selesaikan Pekerjaan setelah ini.", confirm: "Simpan Masukan" },
+    record_feedback: { title: "Catat balasan pemohon", description: "Pemohon membalas lewat WhatsApp? Tempel balasannya di sini agar koreksi atau persetujuannya terdokumentasi. Persetujuan belum otomatis menyelesaikan pekerjaan — lanjutkan ke Selesaikan Pekerjaan setelah ini.", confirm: "Simpan Balasan" },
     complete: {
       title: "Selesaikan Pekerjaan?",
       description: "Pastikan pekerjaan ini sudah selesai. Jika penyelesaian telah dibahas atau disepakati di luar aplikasi, kamu dapat mencatatnya di sini agar status dan riwayat pekerjaan tetap akurat.",
@@ -431,11 +525,20 @@ export function QcFlowActions({
 
   return (
     <div className="flex flex-col gap-3">
-      {flash && <Alert kind="success">{flash}</Alert>}
+      {flash && (
+        <Alert kind="success">
+          {flash}
+          {flashLink && (
+            <a href={flashLink} target="_blank" rel="noopener noreferrer" className="mt-1 inline-flex items-center gap-1 font-semibold underline" data-testid="open-requester-view">
+              <ExternalLink className="size-3.5" aria-hidden="true" /> Buka halaman pemohon
+            </a>
+          )}
+        </Alert>
+      )}
       <div className="flex flex-col gap-2" data-testid="qc-actions">
         {primary.map((a) => {
           if (a === "submit_qc") return (
-            <Button key={a} icon={<Send className="size-4" />} onClick={() => open("handover")} className="w-full justify-center">{ACTION_LABEL.submit_qc}</Button>
+            <Button key={a} icon={<Send className="size-4" />} onClick={() => open("handover")} className="w-full justify-center">{HANDOVER_BUTTON_LABEL}</Button>
           );
           if (a === "approve_qc") return <Button key={a} icon={<ShieldCheck className="size-4" />} onClick={() => open("approve_qc")} className="w-full justify-center">{ACTION_LABEL.approve_qc}</Button>;
           if (a === "request_access") return <Button key={a} variant="secondary" icon={<KeyRound className="size-4" />} onClick={() => open("request_access")} className="w-full justify-center">{ACTION_LABEL.request_access}</Button>;
@@ -447,11 +550,29 @@ export function QcFlowActions({
           if (!reviewed) return <Button key={a} variant="secondary" size="sm" icon={<CheckCircle2 className="size-4" />} onClick={() => open("complete")} className="w-full justify-center border-[#0f766e]! bg-[#e3f3ef]! font-semibold text-[#0b5c55]! hover:bg-[#d2ece6]!">Selesaikan tanpa review</Button>;
           return <Button key={a} variant="secondary" icon={<CheckCircle2 className="size-4" />} onClick={() => open("complete")} className="w-full justify-center">{ACTION_LABEL.complete}</Button>;
         })}
+        {qcStatus === "pending" && actions.includes("withdraw_qc") && managerContacts.length > 0 && (
+          <div className="flex flex-col gap-1.5 rounded-xl border border-line bg-subtle p-3" data-testid="notify-manager">
+            <p className="text-[13px] text-ink-2">Hasil menunggu pemeriksaan. Kabari Manager agar segera diperiksa — keputusan QC tetap dicatat Manager di aplikasi.</p>
+            {managerContacts.map((m) => (
+              <Button key={m.whatsapp} variant="secondary" size="sm" icon={<MessageCircle className="size-4" aria-hidden="true" />} onClick={() => notifyManager(m)} className="w-full justify-center">
+                {`Kabari ${m.name} via WA`}
+              </Button>
+            ))}
+          </div>
+        )}
+        {reminder && waNumber && (
+          <div className="flex flex-col gap-1.5 rounded-xl border border-warn/40 bg-warn-soft p-3" data-testid="wa-reminder">
+            <p className="text-[13px] text-[#7a4a06]">Belum ada tanggapan untuk <strong>{versionLabel(reminder.purpose, reminder.version)}</strong> sejak {formatDateTime(reminder.sentAt)}.</p>
+            <Button variant="secondary" icon={<BellRing className="size-4" aria-hidden="true" />} onClick={() => sendReminder(waNumber, reminder)} className="w-full justify-center border-warn/50! text-[#7a4a06]!">
+              Ingatkan Pemohon via WA
+            </Button>
+          </div>
+        )}
         {!canManager && canRequester && (
           <Button variant="secondary" icon={<Send className="size-4" />} onClick={() => open("handover")} className="w-full justify-center">
             {/* Manager sudah ACC & "Ke Manager" tidak lagi ditawarkan (lihat checkWorkflowAction) — ini
                 giliran PERTAMA meneruskan hasil yang sudah disetujui ke pemohon, bukan "kirim ULANG". */}
-            {deliveryEmpty ? "Tambahkan File ke Pengiriman" : qcStatus === "approved" ? "Ajukan ke Pemohon" : "Kirim Ulang ke Pemohon"}
+            {deliveryEmpty ? (fileReported ? "Kirim Ulang File ke Pemohon" : "Tambahkan File ke Pengiriman") : qcStatus === "approved" ? "Ajukan ke Pemohon" : "Kirim Ulang ke Pemohon"}
           </Button>
         )}
       </div>
@@ -516,6 +637,7 @@ export function QcFlowActions({
                       <p><span className="text-ink-2">Ditujukan ke:</span> <span className="font-medium text-ink">{managerNames.length ? `Manager (${managerNames.join(", ")})` : "Manager"}</span></p>
                       <p><span className="text-ink-2">Status QC saat ini:</span> <span className="font-medium text-ink">{QC_STATUS_LABEL[qcStatus]}</span></p>
                       <p className="text-[13px] text-ink-2 sm:col-span-2">Mengajukan QC belum berarti disetujui. Manager dapat menyetujui, meminta revisi, atau meminta file/akses bila belum bisa memeriksa.</p>
+                      {managerContacts.length > 0 && <p className="text-[13px] text-ink-2 sm:col-span-2">Setelah diajukan, Anda dapat mengabari Manager lewat WhatsApp dengan tautan langsung ke pekerjaan ini.</p>}
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -577,12 +699,36 @@ export function QcFlowActions({
 
               {dest === "requester" && (
                 <section className="flex flex-col gap-4" aria-labelledby={`${uid}-info`}>
+                  <fieldset className="grid gap-2 sm:grid-cols-2" disabled={busy} data-testid="delivery-purpose">
+                    <legend className="mb-2 text-sm font-semibold text-ink">Jenis kiriman · {versionLabel(purpose, nextVersion)}</legend>
+                    {([
+                      ["correction", "Minta koreksi (draf)", "Pemohon diminta mengecek dan memberi koreksi."],
+                      ["final", "Hasil final", "Hasil akhir untuk disetujui pemohon."],
+                    ] as const).map(([v, label, hint]) => (
+                      <label key={v} className={cn("flex cursor-pointer gap-2.5 rounded-xl border p-3 text-sm", purpose === v ? "border-accent bg-accent-soft" : "border-line hover:border-line-strong")}>
+                        <input type="radio" name={`${uid}-purpose`} checked={purpose === v} onChange={() => { setPurpose(v); setMessageDraft(null); }} className="mt-0.5 accent-[#0f766e]" />
+                        <span><span className="block font-medium text-ink">{label}</span><span className="block text-[13px] text-ink-2">{hint}</span></span>
+                      </label>
+                    ))}
+                  </fieldset>
+                  <Field label="Pertanyaan untuk pemohon" htmlFor={`${uid}-q`} hint="Opsional. Ikut di pesan WhatsApp dan tampil di halaman Riwayat pemohon, mis. &quot;Warna logonya begini oke?&quot;">
+                    <Textarea id={`${uid}-q`} value={question} onChange={(e) => { setQuestion(e.target.value); setMessageDraft(null); }} maxLength={500} disabled={busy} className="min-h-14" />
+                  </Field>
                   <h3 id={`${uid}-info`} className="text-sm font-semibold text-ink">Pratinjau pesan{waNumber ? " WhatsApp" : ""}</h3>
                   {waNumber ? (
                     <div className="rounded-xl bg-[#e7f5ec] p-3" data-testid="wa-preview">
                       <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-ink-2"><MessageCircle className="size-3.5" aria-hidden="true" /> Ke {requester.name} · {formatWhatsappDisplay(waNumber)}</p>
-                      <Textarea aria-label="Isi pesan WhatsApp" value={message} onChange={(e) => setMessageDraft(e.target.value)} maxLength={1500} disabled={busy} className="min-h-40 bg-white" />
+                      <Textarea aria-label="Isi pesan WhatsApp" value={message} onChange={(e) => { if (messageDraft === null) setDraftBase(defaultMessage); setMessageDraft(e.target.value); }} maxLength={1500} disabled={busy} className="min-h-40 bg-white" />
                       <p className="mt-2 text-[13px] text-ink-2">Anda dapat mengubah pesan. WhatsApp akan terbuka dengan pesan ini; tekan kirim di WhatsApp untuk menyelesaikannya.{sendFiles.length > 0 ? " File dikirim sebagai satu tautan ke halaman hasil. Bila ingin melampirkan file langsung, seret berkas aslinya ke percakapan WhatsApp setelah terbuka." : ""}</p>
+                      {draftStale && (
+                        <div className="mt-2 flex flex-col gap-2 rounded-lg border border-warn/40 bg-warn-soft p-2.5 text-[13px] text-[#7a4a06]" role="alert" data-testid="wa-draft-stale">
+                          <p>Anda mengubah file/versi setelah mengedit pesan — daftar file di pesan mungkin tidak sama dengan yang akan tercatat dan terlihat pemohon di Riwayat.</p>
+                          <div className="flex flex-wrap gap-2">
+                            <Button size="sm" onClick={() => { setMessageDraft(null); setDraftBase(null); }}>Susun ulang pesan</Button>
+                            <Button size="sm" variant="secondary" onClick={() => setDraftBase(defaultMessage)}>Tetap pakai pesan saya</Button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <Field label="Media penyerahan" htmlFor={`${uid}-ch`} error={fieldError.channel}>
@@ -592,16 +738,41 @@ export function QcFlowActions({
                       </Select>
                     </Field>
                   )}
-                  <Field label="Catatan penyerahan (internal)" htmlFor={`${uid}-note`} error={fieldError.note} hint="Opsional. Tidak terlihat oleh pemohon.">
+                  <Field
+                    label={finalWithoutFiles ? "Alasan hasil final tanpa file (internal)" : "Catatan penyerahan (internal)"}
+                    htmlFor={`${uid}-note`}
+                    required={finalWithoutFiles}
+                    error={fieldError.note}
+                    hint={finalWithoutFiles ? `Wajib (minimal ${FINAL_NO_FILE_REASON_MIN} karakter) — mis. "File dikirim langsung di WhatsApp karena ukurannya besar". Tidak terlihat oleh pemohon.` : "Opsional. Tidak terlihat oleh pemohon."}
+                  >
                     <Textarea id={`${uid}-note`} value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} disabled={busy} className="min-h-16" />
                   </Field>
                   {deliveryEmpty && (
-                    <Alert kind="warning">Pengiriman sebelumnya tercatat <strong>tanpa file atau link hasil</strong>, jadi pemohon belum bisa melihat hasilnya. Lampirkan file atau link di bawah untuk melengkapinya.</Alert>
+                    <Alert kind="warning">{fileReported ? <>Pemohon melaporkan <strong>file tidak bisa dibuka atau tidak ditemukan</strong>. Lampirkan ulang file atau link hasil di bawah, lalu kirim.</> : <>Pengiriman sebelumnya tercatat <strong>tanpa file atau link hasil</strong>, jadi pemohon belum bisa melihat hasilnya. Lampirkan file atau link di bawah untuk melengkapinya.</>}</Alert>
                   )}
                 </section>
               )}
 
               {dest && resultsBlock}
+              {dest === "requester" && (
+                <section className="rounded-xl border border-teal/30 bg-[#f3faf8] p-4" aria-label="Yang akan dilihat pemohon" data-testid="requester-preview">
+                  <h3 className="text-sm font-semibold text-ink">Yang akan dilihat pemohon di Riwayat</h3>
+                  <div className="mt-2 rounded-lg border border-line bg-surface p-3 text-[13px]">
+                    <p className="font-semibold text-navy">{versionLabel(purpose, nextVersion)} <span className="ml-1 rounded-full bg-teal/10 px-2 py-0.5 text-[11px] font-medium text-teal">Terbaru</span></p>
+                    {question.trim() && <p className="mt-1.5 text-ink"><span className="font-medium text-teal">Pertanyaan dari PIC:</span> {question.trim()}</p>}
+                    {sendFiles.length > 0 || links.some((l) => pickedLinks.has(l.id)) || link.trim() ? (
+                      <ul className="mt-1.5 flex flex-col gap-1 text-ink">
+                        {sendFiles.map((f) => <li key={f.id} className="truncate">📄 {f.fileName}</li>)}
+                        {links.filter((l) => pickedLinks.has(l.id)).map((l) => <li key={l.id} className="truncate">🔗 {l.title}</li>)}
+                        {link.trim() && <li className="truncate">🔗 {link.trim()}</li>}
+                      </ul>
+                    ) : (
+                      <p className="mt-1.5 text-warn">Tidak ada file — pemohon hanya melihat keterangan &quot;hasil dikirim langsung oleh PIC{waNumber ? " lewat WhatsApp" : ""}&quot;. Pastikan Anda melampirkan file di chat WhatsApp.</p>
+                    )}
+                    <p className="mt-2 text-ink-3">+ tombol Setujui Hasil / Minta Revisi</p>
+                  </div>
+                </section>
+              )}
               {dest === "requester" && !hasAttachmentNow && !deliveryEmpty && (
                 <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line p-3 text-sm text-ink" data-testid="send-without-files">
                   <input type="checkbox" checked={noFilesOk} onChange={(e) => setNoFilesOk(e.target.checked)} disabled={busy} className="mt-0.5 size-4" />
@@ -613,9 +784,21 @@ export function QcFlowActions({
           )}
 
           {dialog === "record_feedback" && (
+            <fieldset className="flex flex-wrap gap-2" disabled={busy} data-testid="reply-source">
+              <legend className="mb-2 text-sm font-medium text-ink">Balasan diterima lewat</legend>
+              {([["whatsapp", "WhatsApp"], ["other", "Media lain (telepon, langsung, email)"]] as const).map(([v, label]) => (
+                <label key={v} className={cn("inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] font-medium", replySource === v ? "border-accent bg-accent-soft text-accent" : "border-line-strong text-ink-2 hover:border-accent")}>
+                  <input type="radio" name={`${uid}-src`} className="sr-only" checked={replySource === v} onChange={() => setReplySource(v)} />
+                  {v === "whatsapp" && <MessageCircle className="size-4" aria-hidden="true" />} {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
+
+          {dialog === "record_feedback" && (
             <fieldset className="flex flex-col gap-2" disabled={busy}>
-              <legend className="mb-1 text-sm font-medium text-ink">Apakah pemohon meminta revisi?<span className="ml-0.5 text-bad" aria-hidden="true">*</span></legend>
-              {([[true, "Ada revisi", "Status menjadi Perlu Revisi — PIC perbaiki hasil lalu ajukan ulang."], [false, "Tidak ada revisi (pemohon menyetujui)", "Belum otomatis Selesai — lanjutkan ke Selesaikan Pekerjaan setelah ini untuk menutup pekerjaan."]] as const).map(([v, label, hint]) => (
+              <legend className="mb-1 text-sm font-medium text-ink">Keputusan pemohon<span className="ml-0.5 text-bad" aria-hidden="true">*</span></legend>
+              {([[true, "Minta koreksi / revisi", "Status menjadi Perlu Revisi — tekan Perbaiki Hasil, lalu kirim versi berikutnya."], [false, replySource === "whatsapp" ? "Disetujui (mis. pemohon membalas \"OK\" di WhatsApp)" : "Disetujui pemohon", replySource === "whatsapp" ? "Tercatat \"Disetujui via WhatsApp\" atas nama Anda beserta buktinya. Belum otomatis Selesai — lanjutkan ke Selesaikan Pekerjaan." : "Belum otomatis Selesai — lanjutkan ke Selesaikan Pekerjaan setelah ini untuk menutup pekerjaan."]] as const).map(([v, label, hint]) => (
                 <label key={label} className={cn("flex cursor-pointer gap-3 rounded-xl border p-3 text-sm", needsRevision === v ? "border-accent bg-accent-soft" : "border-line")}>
                   <input type="radio" name={`${uid}-rev`} checked={needsRevision === v} onChange={() => setNeedsRevision(v)} className="mt-1 accent-[#0f766e]" />
                   <span><span className="block font-medium text-ink">{label}</span><span className="block text-ink-2">{hint}</span></span>
@@ -678,14 +861,21 @@ export function QcFlowActions({
 
           {dialog && dialog !== "handover" && (
             <Field
-              label={dialog === "request_revision" ? "Instruksi revisi" : dialog === "record_feedback" ? "Ringkasan masukan pemohon" : dialog === "complete" ? "Catatan penyelesaian" : "Catatan"}
+              label={dialog === "request_revision" ? "Instruksi revisi" : dialog === "record_feedback" ? (replySource === "whatsapp" ? "Balasan WhatsApp pemohon" : "Ringkasan balasan pemohon") : dialog === "complete" ? "Catatan penyelesaian" : "Catatan"}
               htmlFor={`${uid}-note`}
               required={dialog === "request_revision" || dialog === "record_feedback" || (dialog === "complete" && completionNeedsNote)}
               error={fieldError.note}
-              hint={dialog === "complete" && completionNeedsNote ? `Minimal ${COMPLETION_NOTE_MIN} karakter.` : dialog === "record_feedback" ? "Catatan internal tim DTIC; tidak terlihat oleh pemohon." : undefined}
+              hint={dialog === "complete" && completionNeedsNote ? `Minimal ${COMPLETION_NOTE_MIN} karakter.` : dialog === "record_feedback" ? (replySource === "whatsapp" ? "Tempel balasan pemohon apa adanya dari WhatsApp. Bila berisi koreksi, teks ini tampil di Riwayat pemohon sebagai catatan revisinya." : "Ringkas tanggapan pemohon. Bila berisi koreksi, teks ini tampil di Riwayat pemohon sebagai catatan revisinya.") : undefined}
             >
-              <Textarea id={`${uid}-note`} value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} disabled={busy} />
+              <Textarea id={`${uid}-note`} value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} disabled={busy} placeholder={dialog === "record_feedback" && replySource === "whatsapp" ? "mis. \"OK kak, sudah sesuai 👍\" atau \"Logonya dibesarkan sedikit ya\"" : undefined} />
             </Field>
+          )}
+          {dialog === "record_feedback" && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium text-ink">Screenshot balasan <span className="font-normal text-ink-2">(opsional, maks. 5)</span></span>
+              <WaEvidencePicker key={evidenceKey} orderId={orderId} disabled={busy} onChange={onEvidence} />
+              <p className="text-[13px] text-ink-2">Bukti tersimpan privat untuk tim DTIC; tidak terlihat oleh pemohon.</p>
+            </div>
           )}
           {error && <p role="alert" className="text-sm text-bad">{error}</p>}
         </div>

@@ -12,6 +12,8 @@ export type UserRow = {
   role: Role;
   memberId: string | null;
   memberName: string | null;
+  /** Nomor WhatsApp akun (628xxxxxxxxx) — untuk tombol "Kabari Manager via WA". */
+  whatsapp: string | null;
   isActive: boolean;
   lastLoginAt: string | null;
   createdAt: string;
@@ -19,9 +21,9 @@ export type UserRow = {
 
 export async function listUsers(): Promise<UserRow[]> {
   const rows = await sql()<
-    { id: string; full_name: string; email: string; role: Role; member_id: string | null; member_name: string | null; is_active: boolean; last_login_at: Date | null; created_at: Date }[]
+    { id: string; full_name: string; email: string; role: Role; member_id: string | null; member_name: string | null; whatsapp: string | null; is_active: boolean; last_login_at: Date | null; created_at: Date }[]
   >`
-    select u.id, u.full_name, u.email, u.role, u.member_id, m.full_name as member_name, u.is_active, u.last_login_at, u.created_at
+    select u.id, u.full_name, u.email, u.role, u.member_id, m.full_name as member_name, u.whatsapp, u.is_active, u.last_login_at, u.created_at
     from app_users u left join dtic_members m on m.id = u.member_id
     order by u.is_active desc, u.role, u.full_name`;
   return rows.map((r) => ({
@@ -31,6 +33,7 @@ export async function listUsers(): Promise<UserRow[]> {
     role: r.role,
     memberId: r.member_id,
     memberName: r.member_name,
+    whatsapp: r.whatsapp,
     isActive: r.is_active,
     lastLoginAt: r.last_login_at?.toISOString() ?? null,
     createdAt: r.created_at.toISOString(),
@@ -51,15 +54,15 @@ function mapDbError(error: unknown): never {
 }
 
 export async function createUser(
-  input: { fullName: string; email: string; role: Role; memberId: string | null; password: string },
+  input: { fullName: string; email: string; role: Role; memberId: string | null; whatsapp?: string | null; password: string },
   actorId: string,
 ): Promise<string> {
   const hash = await hashPassword(input.password);
   try {
     return await sql().begin(async (tx) => {
       const [row] = await tx<{ id: string }[]>`
-        insert into app_users (full_name, email, password_hash, role, member_id, is_active)
-        values (${input.fullName}, ${input.email}, ${hash}, ${input.role}, ${input.memberId}, true)
+        insert into app_users (full_name, email, password_hash, role, member_id, whatsapp, is_active)
+        values (${input.fullName}, ${input.email}, ${hash}, ${input.role}, ${input.memberId}, ${input.whatsapp ?? null}, true)
         returning id`;
       await tx`insert into auth_audit_log (actor_user_id, target_user_id, action, detail)
                values (${actorId}, ${row.id}, 'user_created', ${tx.json({ email: input.email, role: input.role, memberId: input.memberId })})`;
@@ -72,7 +75,7 @@ export async function createUser(
 
 export async function updateUser(
   id: string,
-  changes: { fullName?: string; role?: Role; memberId?: string | null; isActive?: boolean },
+  changes: { fullName?: string; role?: Role; memberId?: string | null; whatsapp?: string | null; isActive?: boolean },
   actorId: string,
 ) {
   const current = await sql()<{ role: Role; is_active: boolean; full_name: string; member_id: string | null }[]>`
@@ -93,6 +96,7 @@ export async function updateUser(
           full_name = coalesce(${changes.fullName ?? null}, full_name),
           role = coalesce(${changes.role ?? null}, role),
           member_id = ${changes.memberId === undefined ? before.member_id : changes.memberId},
+          whatsapp = ${changes.whatsapp === undefined ? tx`whatsapp` : changes.whatsapp},
           is_active = coalesce(${changes.isActive ?? null}, is_active)
         where id = ${id}`;
       await tx`insert into auth_audit_log (actor_user_id, target_user_id, action, detail)

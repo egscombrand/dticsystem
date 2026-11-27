@@ -65,7 +65,10 @@ export async function loadVersions(q: Q, orderId: string): Promise<ReviewVersion
     const latest = window.at(-1);
     out.push({
       deliveryId: e.id,
-      versionNo: out.length + 1,
+      // Nomor = urutan pengiriman ke pemohon (termasuk yang tanpa file) — sama dengan "Draf vN" di pesan WhatsApp,
+      // label di Riwayat, dan "Versi N" di Hasil akhir. Pengiriman tanpa file tidak muncul di sini, tetapi tetap
+      // menghabiskan nomornya supaya keempat tempat itu tidak pernah berbeda.
+      versionNo: i + 1,
       at: e.created_at.toISOString(),
       deliveredBy: e.actor_name,
       files: files.map((f) => ({ id: f.id, fileName: f.file_name, mimeType: f.mime_type, previewKind: previewKindOf(f.mime_type, f.file_name) })),

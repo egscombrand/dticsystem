@@ -42,7 +42,7 @@ export function OrderTable({ orders, now, superAdmin = false }: { orders: OrderL
                   <td className="max-w-[280px] px-5 py-3.5">
                     <Link href={`/dtic/orders/${o.id}`} className="block rounded focus-visible:outline-offset-4">
                       <span className="block truncate font-medium text-ink group-hover:text-accent">{o.title}</span>
-                      <span className="mt-0.5 block font-mono text-xs text-ink-3">{o.orderNumber}</span>
+                      <span className="mt-0.5 block font-mono text-xs text-ink-3">{o.orderNumber}{o.isTest && <span className="ml-1.5 rounded-full bg-brand-violet-soft px-1.5 py-px font-sans text-[10px] font-semibold text-brand-violet" title="Pengajuan uji">UJI</span>}</span>
                       {o.telegramNotifyFailed && (
                         <span className="mt-1 inline-flex items-center gap-1 text-[11px] text-bad" title="Notifikasi Telegram untuk order ini gagal terkirim. Lihat Integrasi Telegram untuk detail & kirim ulang.">
                           <BellOff className="size-3" aria-hidden="true" /> Notifikasi belum terkirim
@@ -128,7 +128,7 @@ export function OrderTable({ orders, now, superAdmin = false }: { orders: OrderL
             <Link href={`/dtic/orders/${o.id}`} className="block px-4 pt-4 pb-3 hover:bg-subtle">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="font-mono text-xs text-ink-3">{o.orderNumber}</p>
+                  <p className="font-mono text-xs text-ink-3">{o.orderNumber}{o.isTest && <span className="ml-1.5 rounded-full bg-brand-violet-soft px-1.5 py-px font-sans text-[10px] font-semibold text-brand-violet">UJI</span>}</p>
                   <p className="mt-0.5 text-sm font-medium text-ink">{o.title}</p>
                   <p className="mt-0.5 text-xs text-ink-3">{o.teamName ? `${o.teamName} · ` : ""}{o.brandName} · {o.requesterName}</p>
                   {o.telegramNotifyFailed && (

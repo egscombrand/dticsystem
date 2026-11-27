@@ -441,3 +441,61 @@ export async function completeDirectDriveUpload(
     returning id, file_name, mime_type, file_size`;
   return { ...toFile(updated), driveSyncStatus: "synced" };
 }
+
+const PROBE_TIMEOUT_MS = 15_000;
+
+/** Baca beberapa byte awal satu file hasil dari penyimpanannya. true = isinya benar-benar bisa dibuka. */
+async function probeResultFile(r: { storage_path: string | null; drive_file_id: string | null }): Promise<boolean> {
+  if (r.storage_path) {
+    const stream = await storage().get(r.storage_path).catch(() => null);
+    if (stream) {
+      const reader = stream.getReader();
+      try {
+        // Aliran bisa diawali potongan KOSONG (fetch di dalam Next.js) — baca sampai ada isi atau aliran berakhir.
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (value && value.byteLength > 0) return true;
+          if (done) break;
+        }
+      } finally {
+        // TIDAK ditunggu: membatalkan body fetch di dalam Next.js bisa menggantung sampai batas waktu — temuan uji
+        // langsung (file sehat di Supabase dianggap "tidak bisa dibuka" karena menunggu cancel). Cukup lepaskan.
+        void reader.cancel().catch(() => {});
+      }
+    }
+  }
+  if (r.drive_file_id) {
+    const head = await (await driveClient()).readFileHead(r.drive_file_id, 16);
+    return head.byteLength > 0;
+  }
+  return false;
+}
+
+/**
+ * Pastikan SETIAP file yang akan diserahkan benar-benar bisa dibuka dari penyimpanannya — bukan sekadar tercatat
+ * di database (kasus nyata DTIC-2026-00036: file tercatat tetapi isinya tidak pernah tersimpan, pemohon menerima
+ * tautan kosong). Dijalankan SEBELUM pengiriman/pengajuan dicatat dan sebelum WhatsApp dibuka. Id yang bukan milik
+ * order ini dibiarkan untuk ditolak assertResultFiles di dalam transaksi.
+ */
+export async function verifyResultFilesReadable(orderId: string, ids: string[]): Promise<void> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return;
+  const rows = await sql()<{ id: string; file_name: string; storage_path: string | null; drive_file_id: string | null }[]>`
+    select id, file_name, storage_path, drive_file_id from order_attachments
+    where order_id = ${orderId} and kind = 'result' and id in ${sql()(unique)}`;
+  const failed: string[] = [];
+  await Promise.all(
+    rows.map(async (r) => {
+      const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), PROBE_TIMEOUT_MS));
+      const ok = await Promise.race([probeResultFile(r).catch(() => false), timeout]);
+      if (!ok) failed.push(r.file_name);
+    }),
+  );
+  if (failed.length > 0) {
+    throw new AppError(
+      `File berikut tidak bisa dibuka dari penyimpanan: ${failed.join(", ")}. Hapus lalu unggah ulang sebelum mengirim — pemohon tidak akan bisa membukanya.`,
+      422,
+      { resultFileIds: "Sebagian file tidak bisa dibuka." },
+    );
+  }
+}

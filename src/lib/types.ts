@@ -52,6 +52,8 @@ export type OrderListItem = {
    *  "Lanjutkan Pekerjaan"/konfirmasi selesai) — riwayat keterlambatan tetap terlihat. TERPISAH dari status
    *  pekerjaan (status), lihat src/lib/sla.ts. */
   slaClosedAt: string | null;
+  /** Pengajuan uji (bukan pekerjaan sungguhan). */
+  isTest: boolean;
   /** Kesepakatan waktu pengerjaan (src/lib/deadline-agreement.ts) — TERPISAH dari status pekerjaan. */
   deadlineAgreementStatus: import("@/lib/deadline-agreement").DeadlineAgreementStatus;
   /** Kategori pekerjaan (tim); null untuk order lama tanpa tim. */

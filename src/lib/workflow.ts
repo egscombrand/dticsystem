@@ -93,7 +93,7 @@ export function checkTransition(input: {
 }): TransitionCheck {
   const t = findTransition(input.from, input.to);
   if (!t && (QC_ONLY_TARGETS.includes(input.to) || input.from === "pending_confirmation" || input.to === "completed")) {
-    return { ok: false, status: 409, message: "Perubahan ini dilakukan lewat alur QC & komunikasi (Ajukan QC, Setujui QC, Kirim ke Pemohon, Selesaikan Pekerjaan), bukan lewat tombol status." };
+    return { ok: false, status: 409, message: "Perubahan ini dilakukan lewat alur QC & komunikasi (Upload & Serahkan Hasil, Setujui QC, Kirim ke Pemohon, Selesaikan Pekerjaan), bukan lewat tombol status." };
   }
   if (!t) return { ok: false, status: 409, message: "Perubahan status ini tidak diizinkan dari status saat ini." };
   if (!canPerform(t, input.actor)) {

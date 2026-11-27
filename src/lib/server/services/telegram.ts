@@ -20,6 +20,7 @@ import {
   claimOutboxById,
   currentChannel,
   newOrderOutboxRows,
+  testOrderDestination,
   getOrderNotificationData,
   getPicChangeData,
   getStatusEventData,
@@ -105,10 +106,22 @@ async function dispatchClaim(claim: ClaimedOutbox, bot: BotConfig): Promise<void
   let label = "";
   try {
     // Grup tujuan (brand atau default) harus masih aktif, terverifikasi, dan tidak berubah sejak antrean dibuat.
-    const channel = await currentChannel(claim.config_id);
-    if (!channel || !channel.isActive || !channel.verified || channel.chatId !== claim.chat_id) {
-      await markOutboxSkipped(claim.id, SKIP_REASON.channel_changed);
-      return;
+    // DATA UJI: dikirim ke grup Telegram Tim IT saja, tidak pernah ke grup notifikasi asli.
+    const testDest = await testOrderDestination(claim.order_id);
+    let target: { chatId: string; threadId: number | null; label: string };
+    if (testDest.isTest) {
+      if (!testDest.target) {
+        await markOutboxSkipped(claim.id, "Pengajuan uji: grup Telegram Tim IT belum aktif/terverifikasi, jadi pesan tidak dikirim (tidak pernah ke grup asli).");
+        return;
+      }
+      target = { ...testDest.target, label: "grup Tim IT (data uji)" };
+    } else {
+      const channel = await currentChannel(claim.config_id);
+      if (!channel || !channel.isActive || !channel.verified || channel.chatId !== claim.chat_id) {
+        await markOutboxSkipped(claim.id, SKIP_REASON.channel_changed);
+        return;
+      }
+      target = { chatId: claim.chat_id, threadId: channel.threadId, label: channel.isDefault ? "grup global" : "grup lama" };
     }
     let text: string | null = null;
     if (claim.kind === "order_created") {
@@ -134,11 +147,12 @@ async function dispatchClaim(claim: ClaimedOutbox, bot: BotConfig): Promise<void
       await markOutboxFailed(claim.id, "Data order tidak ditemukan.", "permanent");
       return;
     }
+    if (testDest.isTest) text = `🧪 <b>DATA UJI</b> — bukan pekerjaan sungguhan.\n\n${text}`;
     const attemptedAt = new Date().toISOString();
-    const result = await sendTelegramText(bot, claim.chat_id, text, channel.threadId);
+    const result = await sendTelegramText(bot, target.chatId, text, target.threadId);
     if (result.ok) {
       await markOutboxSent(claim.id);
-      console.info(`[telegram] ${label}: terkirim ke ${channel.isDefault ? "grup global" : "grup lama"} (${maskChatId(claim.chat_id)}${channel.threadId ? `, topik #${channel.threadId}` : ""}), percobaan ${claim.attempts}, ${attemptedAt}`);
+      console.info(`[telegram] ${label}: terkirim ke ${target.label} (${maskChatId(target.chatId)}${target.threadId ? `, topik #${target.threadId}` : ""}), percobaan ${claim.attempts}, ${attemptedAt}`);
       return;
     }
     console.error(`[telegram] ${label}: Telegram menolak/gagal (${result.errorCode ?? "tanpa respons"}), percobaan ${claim.attempts}, ${attemptedAt}`);
@@ -419,6 +433,13 @@ export async function sendTestOrderMessage(orderId: string, actorId: string): Pr
   if (!bot) return { ok: false, code: "no_token", message: botDiagnosisMessage(diagnoseBotConfig()) ?? NO_TOKEN_MESSAGE };
   const data = await getOrderNotificationData(orderId);
   if (!data) throw new NotFoundError("Order tidak ditemukan.");
+  const testDest = await testOrderDestination(orderId);
+  if (testDest.isTest) {
+    if (!testDest.target) return { ok: false, code: "no_destination", message: "Pengajuan uji: grup Telegram Tim IT belum aktif/terverifikasi." };
+    const rt = await sendTelegramText(bot, testDest.target.chatId, `🧪 <b>DATA UJI</b>\n${TEST_MESSAGE_PREFIX}${buildOrderMessage(data, bot.appUrl)}`, testDest.target.threadId);
+    await recordAudit(actorId, "telegram_test_sent", { orderNumber: data.orderNumber, ok: rt.ok, destination: "test_group" });
+    return rt.ok ? { ok: true, message: "Pesan uji terkirim ke grup Tim IT (data uji)." } : { ok: false, message: rt.message };
+  }
   const route = await resolveOrderDestination(orderId);
   if (route.status !== "pending" || !route.chatId) return { ok: false, code: "no_destination", message: route.reason === SKIP_REASON.event_disabled ? route.reason : NO_DESTINATION_RESEND_MESSAGE };
   const target = route.configId ? await currentChannel(route.configId) : null;

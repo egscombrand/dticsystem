@@ -614,8 +614,8 @@ export const TUTORIALS: Tutorial[] = [
         target: { page: "/dtic/orders/*", selector: '[data-testid="results"]' },
       },
       {
-        title: "Mengunggah dan mengajukan QC",
-        body: "Masih di halaman detail yang sama, di panel 'Langkah berikutnya': setelah pekerjaan mulai dikerjakan, tombol 'Ajukan QC' muncul di sini dan membuka dialog untuk memilih file hasil (yang sudah diunggah atau mengunggah baru) lalu mengajukannya untuk QC. Setelah diajukan, status berubah menjadi 'Menunggu QC Manager' — Anda akan melihat hasil keputusannya (disetujui/revisi) di status dan riwayat aktivitas pekerjaan ini.",
+        title: "Mengunggah dan menyerahkan hasil",
+        body: "Masih di halaman detail yang sama, di panel 'Langkah berikutnya': setelah pekerjaan mulai dikerjakan, tombol 'Upload & Serahkan Hasil' muncul di sini. Tombol ini membuka dialog untuk mengunggah file hasil (atau memilih yang sudah ada), lalu memilih tujuan: ke Manager untuk QC (opsional — status menjadi 'Menunggu QC Manager') atau langsung ke Pemohon lewat WhatsApp sebagai draf minta koreksi atau hasil final. Keputusan dan balasannya tercatat di status, Alur koreksi, dan riwayat aktivitas pekerjaan ini.",
         target: { page: "/dtic/orders/*", selector: '[data-testid="next-step"]' },
       },
       {

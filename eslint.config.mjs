@@ -9,6 +9,8 @@ const eslintConfig = defineConfig([
   globalIgnores([
     // Default ignores of eslint-config-next:
     ".next/**",
+    // Build terpisah untuk E2E (NEXT_DIST_DIR=.next-e2e) — artefak, bukan kode sumber.
+    ".next-e2e/**",
     "out/**",
     "build/**",
     "next-env.d.ts",

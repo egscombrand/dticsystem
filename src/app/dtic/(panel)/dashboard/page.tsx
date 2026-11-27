@@ -5,6 +5,8 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import Link from "next/link";
 import { BrandSummaryCard } from "@/components/dashboard/brand-summary";
+import { AttentionCard } from "@/components/dashboard/attention-card";
+import { listAttentionItems } from "@/lib/server/repositories/attention";
 import { DashboardFilterBar } from "@/components/dashboard/filter-bar";
 import { DeadlineText } from "@/components/orders/deadline-text";
 import { OverdueBadge, PriorityBadge, StatusBadge } from "@/components/ui/badge";
@@ -56,10 +58,13 @@ async function DashboardContent({ searchParams }: { searchParams: PageProps<"/dt
   const trendFrom = dateKeyToUtcStart(addDaysToKey(trendToKey, -(spanDays - 1)))!;
   const trendTo = dateKeyToUtcStart(addDaysToKey(trendToKey, 1))!;
 
-  const [brands, data, charts] = await Promise.all([
+  // "Perlu perhatian" hanya untuk yang mengawasi (Manager/Super Admin); Staff melihat masalahnya di halaman pekerjaannya.
+  const canOversee = session.role === "manager" || session.role === "super_admin";
+  const [brands, data, charts, attention] = await Promise.all([
     listBrands(),
     getDashboardData({ from: range.from, to: range.to, brandId, scope }, now),
     getDashboardCharts({ scope, brandId, trendFrom, trendTo, rangeFrom: range.from, rangeTo: range.to }),
+    canOversee ? listAttentionItems(now) : Promise.resolve(null),
   ]);
   const { stats } = data;
   const listLink = (extra: Record<string, string>) => `/dtic/orders${buildQuery({ brand: brandId, ...extra })}`;
@@ -86,6 +91,8 @@ async function DashboardContent({ searchParams }: { searchParams: PageProps<"/dt
           <StatCard label="Menunggu Tindakan" value={stats.actionNeeded} icon={Hourglass} tone="warning" hint="Belum mulai, menunggu QC, atau perlu revisi" href={`/dtic/orders?view=action`} />
         </div>
       </div>
+
+      {attention && <div className="mt-6"><AttentionCard items={attention} /></div>}
 
       <div className="mt-6 grid gap-6 xl:grid-cols-3">
         <Card className="xl:col-span-2">

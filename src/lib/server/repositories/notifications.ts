@@ -520,3 +520,17 @@ export async function getStatusEventData(orderId: string, historyId: string): Pr
     picInfos: await picInfosOf(r.order_id),
   };
 }
+
+/**
+ * Tujuan notifikasi untuk PENGAJUAN UJI (orders.is_test): grup Telegram Tim IT (feedback_telegram_channel), BUKAN grup
+ * notifikasi asli. `target` null bila grup Tim IT belum aktif/terverifikasi — pengirim lalu MELEWATI pesan itu dan tidak
+ * pernah jatuh ke grup asli.
+ */
+export async function testOrderDestination(orderId: string): Promise<{ isTest: false } | { isTest: true; target: { chatId: string; threadId: number | null } | null }> {
+  const [o] = await sql()<{ is_test: boolean }[]>`select is_test from orders where id = ${orderId}`;
+  if (!o?.is_test) return { isTest: false };
+  const [c] = await sql()<{ chat_id: string; message_thread_id: number | null; is_active: boolean; verification_status: string }[]>`
+    select chat_id, message_thread_id, is_active, verification_status from feedback_telegram_channel limit 1`;
+  if (!c || !c.is_active || c.verification_status !== "verified") return { isTest: true, target: null };
+  return { isTest: true, target: { chatId: c.chat_id, threadId: c.message_thread_id } };
+}

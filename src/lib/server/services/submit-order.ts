@@ -71,7 +71,7 @@ export type SubmitResult = {
   attachmentCount: number;
 };
 
-export async function submitOrder(form: FormData): Promise<SubmitResult> {
+export async function submitOrder(form: FormData, opts: { isTest?: boolean } = {}): Promise<SubmitResult> {
   const raw: Record<string, string | string[]> = {};
   for (const key of FORM_FIELDS) {
     const v = str(form.get(key));
@@ -128,7 +128,7 @@ export async function submitOrder(form: FormData): Promise<SubmitResult> {
   }
 
   try {
-    const created = await insertOrder(orderId, input, uploaded);
+    const created = await insertOrder(orderId, input, uploaded, { isTest: opts.isTest === true });
     return { ...created, duplicate: false, attachmentCount: uploaded.length };
   } catch (error) {
     // Jangan tinggalkan berkas yatim bila penyimpanan database gagal.

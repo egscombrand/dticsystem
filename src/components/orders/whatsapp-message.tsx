@@ -190,7 +190,7 @@ export function WhatsappMessageButton({
           {opened && (
             <Alert kind="info">
               WhatsApp sudah dibuka dengan pesan ini. Pesan belum terkirim sampai Anda menekan kirim di WhatsApp.
-              {template === "send_result" || template === "result_ready" || template === "revision_done" ? " Setelah hasil benar-benar terkirim, catat lewat Ajukan QC → Langsung ke Pemohon." : ""}
+              {template === "send_result" || template === "result_ready" || template === "revision_done" ? " Setelah hasil benar-benar terkirim, catat lewat Upload & Serahkan Hasil → Langsung ke Pemohon." : ""}
             </Alert>
           )}
         </div>

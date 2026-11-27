@@ -69,7 +69,7 @@ export function ResultFiles({ orderId, files }: { orderId: string; files: Result
     }
   }
 
-  if (files.length === 0) return <p className="text-[15px] text-ink-2">Belum ada file hasil yang diunggah. Unggah file saat menekan Ajukan QC atau saat mengirim ke pemohon.</p>;
+  if (files.length === 0) return <p className="text-[15px] text-ink-2">Belum ada file hasil yang diunggah. Unggah file lewat tombol Upload & Serahkan Hasil di panel Langkah berikutnya.</p>;
 
   // Dikelompokkan per PIC pengunggah: siapa mengerjakan apa terlihat langsung. Urutan file di dalam kelompok tetap terbaru dulu.
   const groups: { name: string; files: ResultFileView[] }[] = [];

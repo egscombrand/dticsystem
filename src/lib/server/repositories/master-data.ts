@@ -33,7 +33,7 @@ export async function listTeamsWithMembers(): Promise<TeamOption[]> {
   const members = await sql()<{ team_id: string; id: string; full_name: string }[]>`
     select tm.team_id, m.id, m.full_name
     from dtic_team_members tm join dtic_members m on m.id = tm.member_id
-    where m.is_active order by m.sort_order, m.full_name`;
+    where m.is_active and not m.is_test order by m.sort_order, m.full_name`;
   return teams.map((t) => ({
     id: t.id,
     slug: t.slug,
@@ -72,7 +72,7 @@ export async function listTeamMemberOptionsByTeam(): Promise<Record<string, Memb
     from dtic_team_members tm
     join dtic_members m on m.id = tm.member_id
     join dtic_departments d on d.id = m.department_id
-    where m.is_active
+    where m.is_active and not m.is_test
     order by m.full_name`;
   const out: Record<string, MemberOption[]> = {};
   for (const r of rows) {
@@ -88,14 +88,15 @@ export async function listTeamMemberOptionsByTeam(): Promise<Record<string, Memb
 }
 
 /** Anggota AKTIF dari satu tim (kandidat PIC untuk order kategori tim tersebut). Kosong bila tim tidak ada. */
-export async function listTeamMemberOptions(teamId: string | null): Promise<MemberOption[]> {
+/** `includeTest`: sertakan PIC uji (hanya untuk pengajuan uji). Bawaan: PIC uji tidak pernah ditawarkan untuk data asli. */
+export async function listTeamMemberOptions(teamId: string | null, opts: { includeTest?: boolean } = {}): Promise<MemberOption[]> {
   if (!teamId) return [];
   const rows = await sql()<{ id: string; full_name: string; position: string; department_name: string; is_active: boolean }[]>`
     select m.id, m.full_name, m.position, d.name as department_name, m.is_active
     from dtic_team_members tm
     join dtic_members m on m.id = tm.member_id
     join dtic_departments d on d.id = m.department_id
-    where tm.team_id = ${teamId} and m.is_active
+    where tm.team_id = ${teamId} and m.is_active and m.is_test = ${opts.includeTest === true}
     order by m.full_name`;
   return rows.map((r) => ({
     id: r.id,
@@ -110,6 +111,7 @@ export async function listMemberOptions(): Promise<MemberOption[]> {
   const rows = await sql()<{ id: string; full_name: string; position: string; department_name: string; is_active: boolean; dept_active: boolean }[]>`
     select m.id, m.full_name, m.position, d.name as department_name, m.is_active, d.is_active as dept_active
     from dtic_members m join dtic_departments d on d.id = m.department_id
+    where not m.is_test
     order by d.sort_order, d.name, m.sort_order, m.full_name`;
   return rows.map((r) => ({
     id: r.id,
@@ -149,8 +151,8 @@ export async function listMasterRows(entity: MasterEntity): Promise<MasterRow[]>
       return rows.map((r) => ({ id: r.id, values: { name: r.name, slug: r.slug, sortOrder: r.sort_order, isActive: r.is_active }, usage: r.usage, subtitle: `${r.slug} · ${r.usage} member` }));
     }
     case "members": {
-      const rows = await db<{ id: string; full_name: string; department_id: string; department_name: string; position: string; email: string | null; sort_order: number; is_active: boolean; telegram_display_name: string | null; telegram_username: string | null; telegram_user_id: string | null; telegram_status: string; account_role: string | null }[]>`
-        select m.id, m.full_name, m.department_id, d.name as department_name, m.position, m.email, m.sort_order, m.is_active,
+      const rows = await db<{ id: string; full_name: string; department_id: string; department_name: string; position: string; email: string | null; sort_order: number; is_active: boolean; telegram_display_name: string | null; telegram_username: string | null; telegram_user_id: string | null; telegram_status: string; account_role: string | null; is_test: boolean }[]>`
+        select m.id, m.full_name, m.department_id, d.name as department_name, m.position, m.email, m.sort_order, m.is_active, m.is_test,
                m.telegram_display_name, m.telegram_username, m.telegram_user_id, m.telegram_status,
                (select u.role from app_users u where u.member_id = m.id) as account_role
         from dtic_members m join dtic_departments d on d.id = m.department_id
@@ -160,7 +162,7 @@ export async function listMasterRows(entity: MasterEntity): Promise<MasterRow[]>
         values: {
           fullName: r.full_name, departmentId: r.department_id, position: r.position, email: r.email, sortOrder: r.sort_order, isActive: r.is_active,
           telegramDisplayName: r.telegram_display_name, telegramUsername: r.telegram_username, telegramUserId: r.telegram_user_id, telegramStatus: r.telegram_status,
-          accountRole: r.account_role,
+          accountRole: r.account_role, isTest: r.is_test === true,
         },
         usage: 0,
         subtitle: `${r.position} of ${r.department_name}${r.email ? ` · ${r.email}` : ""}`,

@@ -1,4 +1,5 @@
 import "server-only";
+import { replySource } from "@/lib/wa-correction";
 import type postgres from "postgres";
 import { ORDERS_PAGE_SIZE } from "@/lib/config/app";
 import { addDaysToKey, dateKeyToUtcStart, formatDeadline, toDateKey } from "@/lib/dates";
@@ -41,6 +42,7 @@ export type OrderRow = {
   stage_started_at: Date | null;
   stage_deadline_at: Date | null;
   sla_closed_at: Date | null;
+  is_test: boolean;
   deadline_agreement_status: DeadlineAgreementStatus;
   team_id: string | null;
   team_name: string | null;
@@ -68,6 +70,7 @@ export function mapListItem(r: OrderRow): OrderListItem {
     stageStartedAt: r.stage_started_at?.toISOString() ?? null,
     stageDeadlineAt: r.stage_deadline_at?.toISOString() ?? null,
     slaClosedAt: r.sla_closed_at?.toISOString() ?? null,
+    isTest: r.is_test === true,
     deadlineAgreementStatus: r.deadline_agreement_status ?? "agreed",
     teamId: r.team_id ?? null,
     teamName: r.team_name ?? null,
@@ -78,7 +81,7 @@ export function mapListItem(r: OrderRow): OrderListItem {
 export function listColumns(db: postgres.Sql) {
   return db`o.id, o.order_number, o.requester_name, o.company, o.department, o.title, o.design_type,
             o.brand_id, b.name as brand_name, o.deadline_at, o.priority, p.name as priority_name,
-            p.tone as priority_tone, o.status, o.qc_status, o.created_at, o.stage_started_at, o.stage_deadline_at, o.sla_closed_at, o.deadline_agreement_status,
+            p.tone as priority_tone, o.status, o.qc_status, o.created_at, o.stage_started_at, o.stage_deadline_at, o.sla_closed_at, o.deadline_agreement_status, o.is_test,
             coalesce(o.team_id, (select dot.team_id from design_order_types dot where dot.id = o.design_order_type_id)) as team_id,
             (select t.name from dtic_teams t where t.id = coalesce(o.team_id, (select dot.team_id from design_order_types dot where dot.id = o.design_order_type_id))) as team_name,
             coalesce((
@@ -554,7 +557,7 @@ async function resolveDesignType(tx: Tx, typeId: string, other: string | null, a
  * Validasi PIC pilihan pemohon. Kategori (tim) harus aktif, jenis pekerjaan harus milik tim itu, dan SETIAP PIC
  * harus anggota AKTIF tim tersebut. Klien tidak bisa menetapkan tim lain atau ID sembarang.
  */
-async function resolveSelectedPics(tx: Tx, teamId: string, typeTeamId: string | null, picIds: string[]): Promise<{ teamName: string; memberIds: string[] }> {
+async function resolveSelectedPics(tx: Tx, teamId: string, typeTeamId: string | null, picIds: string[], isTest = false): Promise<{ teamName: string; memberIds: string[] }> {
   const [team] = await tx<{ id: string; name: string; is_active: boolean }[]>`select id, name, is_active from dtic_teams where id = ${teamId} for share`;
   if (!team || !team.is_active) {
     throw new AppError("Kategori pekerjaan tidak tersedia.", 422, { teamId: "Kategori pekerjaan tidak tersedia. Pilih kategori lain." });
@@ -565,6 +568,8 @@ async function resolveSelectedPics(tx: Tx, teamId: string, typeTeamId: string | 
   const members = await tx<{ id: string }[]>`
     select m.id from dtic_team_members tm join dtic_members m on m.id = tm.member_id
     where tm.team_id = ${team.id} and m.is_active
+      -- Pengajuan uji hanya boleh memakai PIC uji; pengajuan asli tidak pernah memakai PIC uji.
+      and m.is_test = ${isTest}
     for share of m`;
   const allowed = new Set(members.map((m) => m.id));
   if (allowed.size === 0) {
@@ -627,8 +632,8 @@ export type AssignmentResult = {
  * - Status order TIDAK diubah di sini.
  */
 async function applyAssignmentChange(tx: Tx, orderId: string, change: AssignmentChange): Promise<AssignmentResult> {
-  const [order] = await tx<{ order_number: string; title: string; status: OrderStatus; team_id: string | null }[]>`
-    select o.order_number, o.title, o.status, coalesce(o.team_id, (select dot.team_id from design_order_types dot where dot.id = o.design_order_type_id)) as team_id from orders o where o.id = ${orderId} for update`;
+  const [order] = await tx<{ order_number: string; title: string; status: OrderStatus; team_id: string | null; is_test: boolean }[]>`
+    select o.is_test, o.order_number, o.title, o.status, coalesce(o.team_id, (select dot.team_id from design_order_types dot where dot.id = o.design_order_type_id)) as team_id from orders o where o.id = ${orderId} for update`;
   if (!order) throw new NotFoundError("Order tidak ditemukan.");
   if (order.status === "completed" || order.status === "cancelled") {
     throw new AppError("Order sudah selesai atau dibatalkan; PIC tidak dapat diubah.", 409, { memberIds: "PIC terkunci untuk order ini." });
@@ -654,6 +659,11 @@ async function applyAssignmentChange(tx: Tx, orderId: string, change: Assignment
 
   if (added.length) {
     const found = await tx<{ id: string; is_active: boolean }[]>`select id, is_active from dtic_members where id in ${tx(added)} for share`;
+    // PIC uji hanya untuk pengajuan uji, dan pengajuan uji hanya memakai PIC uji.
+    const [{ mismatched }] = await tx<{ mismatched: number }[]>`select count(*)::int as mismatched from dtic_members where id in ${tx(added)} and is_test <> ${order.is_test}`;
+    if (mismatched > 0) {
+      throw new AppError(order.is_test ? "Pengajuan uji hanya boleh memakai PIC uji." : "PIC uji tidak bisa ditugaskan ke pekerjaan sungguhan.", 422, { memberIds: "PIC tidak sesuai jenis data (uji/asli)." });
+    }
     if (found.length !== added.length)
       throw new AppError("Member tidak ditemukan.", 422, { memberIds: "Ada member yang tidak ditemukan. Muat ulang halaman." });
     if (found.some((m) => !m.is_active))
@@ -722,7 +732,8 @@ export async function setOrderAssignees(orderId: string, change: AssignmentChang
 }
 
 /** Simpan order + lampiran dalam satu transaksi. Nomor order & timestamp dibuat database. */
-export async function insertOrder(orderId: string, input: OrderSubmissionInput, attachments: NewAttachment[]) {
+export async function insertOrder(orderId: string, input: OrderSubmissionInput, attachments: NewAttachment[], opts: { isTest?: boolean } = {}) {
+  const isTest = opts.isTest === true;
   return sql().begin(async (tx) => {
     const brand = await tx<{ is_active: boolean; name: string }[]>`select is_active, name from brands where id = ${input.brandId} for share`;
     if (!brand[0] || !brand[0].is_active) {
@@ -731,15 +742,15 @@ export async function insertOrder(orderId: string, input: OrderSubmissionInput, 
     const type = await resolveDesignType(tx, input.designTypeId, input.designTypeOther);
     const priority = await resolvePriority(tx, input.priority);
     // PIC = anggota tim yang DIPILIH pemohon, setelah divalidasi sebagai anggota aktif tim kategori.
-    const team = await resolveSelectedPics(tx, input.teamId, type.teamId, input.picIds);
+    const team = await resolveSelectedPics(tx, input.teamId, type.teamId, input.picIds, isTest);
     const [row] = await tx<CreatedOrderRow[]>`
       insert into orders (
         id, submission_key, requester_name, requester_whatsapp, company, department, brand_id, design_order_type_id, design_type,
-        design_size, title, brief, brief_rich, drive_url, deadline_at, priority, status, team_id
+        design_size, title, brief, brief_rich, drive_url, deadline_at, priority, status, team_id, is_test
       ) values (
         ${orderId}, ${input.submissionKey}, ${input.requesterName}, ${input.requesterWhatsapp}, ${null}, ${input.department}, ${input.brandId},
         ${type.id}, ${type.label}, ${input.designSize}, ${input.title}, ${input.brief},
-        ${tx.json(input.briefRich as postgres.JSONValue)}, ${input.driveUrl ?? null}, ${input.deadlineAt}, ${priority}, 'assigned', ${input.teamId}
+        ${tx.json(input.briefRich as postgres.JSONValue)}, ${input.driveUrl ?? null}, ${input.deadlineAt}, ${priority}, 'assigned', ${input.teamId}, ${isTest}
       )
       returning id, order_number, title, status, created_at, deadline_at, ${brand[0].name}::text as brand_name, design_type`;
     for (const a of attachments) {
@@ -1072,7 +1083,9 @@ export async function getPublicQcEvents(orderId: string): Promise<{ kind: string
   }));
 }
 
-export type PublicDeliveryDecision = "awaiting" | "approved" | "revision_requested";
+/** "superseded" = pengajuan lama yang tidak pernah ditanggapi dan sudah digantikan pengajuan berikutnya.
+ *  "closed" = pekerjaan sudah selesai/dibatalkan sebelum pengajuan ini ditanggapi (tidak meminta keputusan lagi). */
+export type PublicDeliveryDecision = "awaiting" | "approved" | "revision_requested" | "superseded" | "closed";
 
 export type PublicDelivery = {
   /** ID peristiwa 'delivery_recorded' ASLI — dipakai memastikan keputusan pemohon (Setujui/Minta Revisi)
@@ -1087,6 +1100,16 @@ export type PublicDelivery = {
   decision: PublicDeliveryDecision;
   decisionAt: string | null;
   decisionNote: string | null;
+  /** Pertanyaan/arahan PIC yang menyertai pengiriman ini (Alur Koreksi via WA). */
+  question: string | null;
+  /** Keputusan diberikan lewat WhatsApp (dicatat PIC) atau langsung di halaman ini. */
+  decisionVia: "whatsapp" | "portal" | "other" | null;
+  /** Tautan hasil yang dicatat bersama pengiriman (kolom "tautan" lama, mis. website/Drive eksternal). */
+  externalLink: string | null;
+  /** Media pengiriman (whatsapp, email, …) — untuk pengiriman tanpa file di sistem. */
+  channel: string | null;
+  /** Tahap yang dicatat PIC (draft/revision/final) — label "Draf vN"/"Hasil final (vN)", sama dengan pesan WA. */
+  stage: string | null;
 };
 
 /**
@@ -1097,11 +1120,11 @@ export type PublicDelivery = {
  */
 export async function getPublicDeliveries(orderId: string): Promise<PublicDelivery[]> {
   const [events, feedback] = await Promise.all([
-    sql()<{ id: string; created_at: Date; detail: Record<string, unknown> }[]>`
-      select id, created_at, detail from order_workflow_events
+    sql()<{ id: string; created_at: Date; link: string | null; stage: string | null; detail: Record<string, unknown> }[]>`
+      select id, created_at, link, stage, detail from order_workflow_events
       where order_id = ${orderId} and kind = 'delivery_recorded' order by created_at asc, id asc`,
-    sql()<{ created_at: Date; needs_revision: boolean | null; summary: string | null }[]>`
-      select created_at, needs_revision, summary from order_workflow_events
+    sql()<{ created_at: Date; needs_revision: boolean | null; summary: string | null; actor_name: string | null; detail: Record<string, unknown> | null }[]>`
+      select created_at, needs_revision, summary, actor_name, detail from order_workflow_events
       where order_id = ${orderId} and kind = 'feedback_recorded' order by created_at asc, id asc`,
   ]);
   const out: PublicDelivery[] = [];
@@ -1117,7 +1140,10 @@ export async function getPublicDeliveries(orderId: string): Promise<PublicDelive
         ? sql()<{ id: string; title: string; url: string }[]>`select id, title, url from order_result_links where id in ${sql()(linkIds)} and order_id = ${orderId}`
         : Promise.resolve([]),
     ]);
-    if (files.length || links.length) {
+    // SEMUA pengiriman ditampilkan — termasuk yang tanpa file di sistem (hasil dikirim langsung lewat WhatsApp/
+    // media lain, atau hanya tautan). Sebelumnya pengiriman kosong disembunyikan sehingga pemohon melihat status
+    // "menunggu tanggapan" tetapi tidak ada apa pun untuk dilihat maupun tombol Setujui/Minta Revisi.
+    {
       // Jendela keputusan untuk PENGAJUAN INI: masukan pemohon antara pengajuan ini dan pengajuan berikutnya
       // (atau sampai sekarang bila ini pengajuan terbaru) — bukan sekadar masukan TERAKHIR secara global,
       // supaya pengajuan lama tidak keliru menampilkan keputusan dari siklus pengajuan berikutnya.
@@ -1129,13 +1155,25 @@ export async function getPublicDeliveries(orderId: string): Promise<PublicDelive
         at: e.created_at.toISOString(),
         files: files.map((f) => ({ id: f.id, fileName: f.file_name, mimeType: f.mime_type })),
         links: links.map((l) => ({ id: l.id, title: l.title, url: l.url })),
-        decision: !latest ? "awaiting" : latest.needs_revision === false ? "approved" : "revision_requested",
+        decision: !latest ? (i === events.length - 1 ? "awaiting" : "superseded") : latest.needs_revision === false ? "approved" : "revision_requested",
         decisionAt: latest ? latest.created_at.toISOString() : null,
         decisionNote: latest ? latest.summary : null,
+        question: typeof e.detail?.question === "string" && e.detail.question.trim() ? e.detail.question : null,
+        decisionVia: latest ? replySource({ actorName: latest.actor_name, detail: latest.detail ?? {} }) : null,
+        externalLink: e.link && /^https?:\/\//i.test(e.link) ? e.link : null,
+        channel: typeof e.detail?.channel === "string" ? e.detail.channel : null,
+        stage: e.stage,
       });
     }
   }
   return out;
+}
+
+/** Id pengajuan TERBARU ('delivery_recorded') order ini — keputusan pemohon hanya untuk pengajuan terbaru. */
+export async function latestDeliveryEventId(orderId: string): Promise<string | null> {
+  const [r] = await sql()<{ id: string }[]>`
+    select id from order_workflow_events where order_id = ${orderId} and kind = 'delivery_recorded' order by created_at desc, id desc limit 1`;
+  return r?.id ?? null;
 }
 
 /** Verifikasi `deliveryId` benar-benar peristiwa 'delivery_recorded' milik order ini — dipakai sebelum

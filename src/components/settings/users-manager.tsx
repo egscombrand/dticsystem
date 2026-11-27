@@ -1,6 +1,6 @@
 "use client";
 
-import { Eye, EyeOff, KeyRound, UserPlus } from "lucide-react";
+import { Eye, EyeOff, KeyRound, MessageCircle, UserPlus } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Alert } from "@/components/ui/alert";
@@ -14,6 +14,7 @@ import { formatDateTime } from "@/lib/dates";
 import { MIN_PASSWORD_LENGTH } from "@/lib/auth/policy.mjs";
 import { ROLE_LABEL, ROLES, type Role } from "@/lib/auth/permissions";
 import type { FieldErrors } from "@/lib/validation/common";
+import { formatWhatsappDisplay } from "@/lib/whatsapp";
 
 type UserItem = {
   id: string;
@@ -22,6 +23,7 @@ type UserItem = {
   role: Role;
   memberId: string | null;
   memberName: string | null;
+  whatsapp: string | null;
   isActive: boolean;
   lastLoginAt: string | null;
 };
@@ -47,6 +49,7 @@ function CreateUserForm({ members, onDone }: { members: MemberItem[]; onDone: (t
       email: String(fd.get("email") ?? ""),
       role: String(fd.get("role") ?? "staff"),
       memberId: String(fd.get("memberId") ?? "") || null,
+      whatsapp: String(fd.get("whatsapp") ?? "").trim() || null,
       password: String(fd.get("password") ?? ""),
     };
     setPending(true);
@@ -84,6 +87,9 @@ function CreateUserForm({ members, onDone }: { members: MemberItem[]; onDone: (t
           {members.filter((m) => m.isActive).map((m) => <option key={m.id} value={m.id}>{m.name} — {m.division}</option>)}
         </Select>
       </Field>
+      <Field label="Nomor WhatsApp (opsional)" htmlFor="u-wa" error={errors.whatsapp} hint="Untuk Manager: PIC dapat mengabari lewat WhatsApp saat mengajukan QC" className="sm:col-span-2">
+        <Input id="u-wa" name="whatsapp" type="tel" inputMode="tel" placeholder="081234567890" disabled={pending} invalid={!!errors.whatsapp} />
+      </Field>
       <Field label="Kata sandi awal" htmlFor="u-password" required error={errors.password} hint={`Minimal ${MIN_PASSWORD_LENGTH} karakter, memuat huruf dan angka`} className="sm:col-span-2">
         <div className="relative">
           <Input id="u-password" name="password" type={show ? "text" : "password"} autoComplete="new-password" required disabled={pending} invalid={!!errors.password} className="pr-11" />
@@ -103,16 +109,20 @@ function UserRow({ user, isSelf, onMsg, onChanged }: { user: UserItem; isSelf: b
   const [busy, setBusy] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [newPassword, setNewPassword] = useState("");
+  const [waOpen, setWaOpen] = useState(false);
+  const [wa, setWa] = useState(user.whatsapp ? `0${user.whatsapp.slice(2)}` : "");
 
-  async function patch(changes: Record<string, unknown>, okText: string) {
+  async function patch(changes: Record<string, unknown>, okText: string): Promise<boolean> {
     setBusy(true);
     onMsg(null);
     try {
       await internalRequest(`/api/internal/users/${user.id}`, "PATCH", changes);
       onMsg({ kind: "success", text: okText });
       onChanged();
+      return true;
     } catch (err) {
       onMsg({ kind: "error", text: errorText(err) });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -144,7 +154,7 @@ function UserRow({ user, isSelf, onMsg, onChanged }: { user: UserItem; isSelf: b
             {user.isActive ? <Badge tone="success" dot>Aktif</Badge> : <Badge tone="muted" dot>Nonaktif</Badge>}
           </div>
           <p className="mt-0.5 truncate text-xs text-ink-3">
-            {user.email} · {user.memberName ? `terhubung ke ${user.memberName}` : "tidak terhubung ke anggota"} · login terakhir {user.lastLoginAt ? formatDateTime(user.lastLoginAt) : "belum pernah"}
+            {user.email} · {user.memberName ? `terhubung ke ${user.memberName}` : "tidak terhubung ke anggota"}{user.whatsapp ? ` · WA ${formatWhatsappDisplay(user.whatsapp)}` : ""} · login terakhir {user.lastLoginAt ? formatDateTime(user.lastLoginAt) : "belum pernah"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -161,9 +171,18 @@ function UserRow({ user, isSelf, onMsg, onChanged }: { user: UserItem; isSelf: b
           <Button size="sm" variant="secondary" disabled={busy || isSelf} onClick={() => void patch({ isActive: !user.isActive }, `${user.fullName} ${user.isActive ? "dinonaktifkan" : "diaktifkan"}.`)}>
             {user.isActive ? "Nonaktifkan" : "Aktifkan"}
           </Button>
+          <Button size="sm" variant="ghost" icon={<MessageCircle className="size-3.5" />} disabled={busy} onClick={() => setWaOpen((v) => !v)}>Nomor WA</Button>
           <Button size="sm" variant="ghost" icon={<KeyRound className="size-3.5" />} disabled={busy} onClick={() => setResetOpen((v) => !v)}>Reset kata sandi</Button>
         </div>
       </div>
+      {waOpen && (
+        <form className="mt-3 flex flex-wrap items-end gap-2 rounded-lg border border-line bg-subtle p-3" onSubmit={(e) => { e.preventDefault(); void patch({ whatsapp: wa.trim() || null }, wa.trim() ? `Nomor WhatsApp ${user.fullName} disimpan.` : `Nomor WhatsApp ${user.fullName} dihapus.`).then((ok) => { if (ok) setWaOpen(false); }); }}>
+          <Field label="Nomor WhatsApp" htmlFor={`wa-${user.id}`} className="min-w-64" hint="Kosongkan untuk menghapus.">
+            <Input id={`wa-${user.id}`} type="tel" inputMode="tel" placeholder="081234567890" value={wa} onChange={(e) => setWa(e.target.value)} disabled={busy} />
+          </Field>
+          <Button type="submit" size="sm" loading={busy}>Simpan</Button>
+        </form>
+      )}
       {resetOpen && (
         <form className="mt-3 flex flex-wrap items-end gap-2 rounded-lg border border-line bg-subtle p-3" onSubmit={(e) => { e.preventDefault(); void reset(); }}>
           <Field label="Kata sandi baru" htmlFor={`pw-${user.id}`} className="min-w-64">

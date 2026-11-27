@@ -1,6 +1,7 @@
 import { authorize, canAccessOrder } from "@/lib/server/auth";
 import { AppError, NotFoundError } from "@/lib/server/errors";
 import { assertSameOrigin, assertUuid, errorResponse, json, readJson } from "@/lib/server/http";
+import { verifyResultFilesReadable } from "@/lib/server/repositories/results";
 import { applyWorkflowAction } from "@/lib/server/repositories/qc";
 import { withTransientRetry } from "@/lib/server/db-diagnostics";
 import { notifyOutbox } from "@/lib/server/services/telegram";
@@ -23,6 +24,10 @@ export async function POST(request: Request, ctx: RouteContext<"/api/internal/or
     const parsed = workflowActionSchema.safeParse(await readJson(request));
     if (!parsed.success) throw new AppError("Periksa kembali isian.", 422, toFieldErrors(parsed.error));
     const s = auth.session;
+    // File yang akan dilihat pemohon/Manager harus benar-benar bisa dibuka — diperiksa sebelum apa pun dicatat.
+    if ((parsed.data.action === "record_delivery" || parsed.data.action === "submit_qc") && parsed.data.resultFileIds?.length) {
+      await verifyResultFilesReadable(id, parsed.data.resultFileIds);
+    }
     // Diulang sekali, hanya untuk error database yang murni sementara (lock/deadlock bentrok, koneksi
     // terputus) — mis. bentrok dengan migrasi yang sedang berjalan. Transaksi yang gagal sudah rollback
     // total; validasi, permission, dan aturan transisi TIDAK pernah membuat kode ini, jadi tidak diulang.

@@ -4,6 +4,21 @@ import { assertSameOrigin, errorResponse, json } from "@/lib/server/http";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
 import { deliverNewOrder } from "@/lib/server/services/telegram";
 import { submitOrder } from "@/lib/server/services/submit-order";
+import { timingSafeEqual } from "node:crypto";
+
+/**
+ * Mode DATA UJI: hanya aktif bila form membawa `testKey` yang sama persis dengan DTIC_TEST_SUBMIT_KEY (minimal 24 karakter)
+ * di environment server. Tanpa variabel itu, mode uji mati sepenuhnya. Pengajuan uji ditandai is_test: notifikasinya ke grup
+ * Telegram Tim IT (bukan grup asli), hanya memakai PIC uji, dan tidak tampil di layar display.
+ */
+function isTestSubmission(form: FormData): boolean {
+  const expected = process.env.DTIC_TEST_SUBMIT_KEY ?? "";
+  const given = form.get("testKey");
+  if (expected.length < 24 || typeof given !== "string") return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 const RATE_LIMIT = Number(process.env.SUBMIT_RATE_LIMIT_MAX ?? 5);
 const RATE_WINDOW_MS = Number(process.env.SUBMIT_RATE_LIMIT_WINDOW_SECONDS ?? 600) * 1000;
@@ -37,7 +52,7 @@ export async function POST(request: Request) {
 
     // Penyimpanan dan notifikasi dipisah. Setelah transaksi commit, pengajuan SELALU dibalas sebagai tersimpan.
     // Kegagalan Telegram hanya memengaruhi field `notification`; detailnya dicatat di log server, tidak ke pemohon.
-    const result = await submitOrder(form);
+    const result = await submitOrder(form, { isTest: isTestSubmission(form) });
     const delivery = await deliverNewOrder(result.id).catch(() => ({ state: "pending" as const, detail: "" }));
     return json(
       {

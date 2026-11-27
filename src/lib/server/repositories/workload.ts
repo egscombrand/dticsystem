@@ -57,7 +57,7 @@ export async function getMemberWorkloads(filters: WorkloadFilters | string | nul
       from order_assignments a join orders o on o.id = a.order_id
       where a.member_id = m.id ${orderFilter}
     ) s
-    where (${scope})
+    where not m.is_test and (${scope})
     order by s.active desc, s.overdue desc, m.full_name`;
   return rows.map((r) => ({
     memberId: r.id,

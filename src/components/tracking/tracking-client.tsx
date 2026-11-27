@@ -19,6 +19,7 @@ import { badgeLabels, type OrderBadges } from "@/lib/collab";
 import { formatDateTime, formatLongDate } from "@/lib/dates";
 import type { CollabSection } from "@/lib/server/services/collab";
 import { PREVIEWABLE_MIME } from "@/lib/files";
+import { fileProblemMessage, purposeOfStage, versionLabel } from "@/lib/wa-correction";
 import type { OrderStatus } from "@/lib/status";
 import { clientStatusLabel, trackingStages } from "@/lib/tracking-labels";
 import { DEADLINE_AGREEMENT_META } from "@/lib/deadline-agreement";
@@ -89,7 +90,12 @@ const DECISION_BADGE: Record<PublicDelivery["decision"], { label: string; classN
   awaiting: null,
   approved: { label: "Disetujui Pemohon", className: "bg-teal/10 text-teal" },
   revision_requested: { label: "Revisi Diminta", className: "bg-warn/10 text-warn" },
+  superseded: { label: "Digantikan pengajuan berikutnya", className: "bg-subtle text-ink-3" },
+  closed: null,
 };
+
+/** Media pengiriman dari sudut pandang pemohon (pengiriman tanpa file di sistem). */
+const SENT_VIA: Record<string, string> = { whatsapp: "WhatsApp", email: "email", direct: "secara langsung", google_drive: "Google Drive", external_link: "tautan", other: "media lain" };
 
 /**
  * CTA keputusan (Setujui Hasil / Minta Revisi) HANYA untuk pengajuan TERBARU yang benar-benar masih
@@ -188,6 +194,27 @@ function DeliveriesSection({ view, onDecided }: { view: TrackingView; onDecided:
   const [busy, setBusy] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const requestKeyRef = useState(() => crypto.randomUUID())[0];
+  // "File tidak bisa dibuka?" — laporan ke PIC lewat Diskusi (satu kunci per kiriman: klik ulang tidak menggandakan).
+  const [report, setReport] = useState<{ deliveryId: string; state: "sending" | "sent" | "error"; message?: string } | null>(null);
+
+  async function reportProblem(d: PublicDelivery, label: string) {
+    setReport({ deliveryId: d.id, state: "sending" });
+    const fd = new FormData();
+    fd.set("order", view.orderNumber);
+    fd.set("body", fileProblemMessage(label));
+    fd.set("requestKey", d.id);
+    try {
+      const res = await fetch("/api/public/tracking/chat", { method: "POST", body: fd });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setReport({ deliveryId: d.id, state: "error", message: data.error ?? "Laporan belum terkirim. Coba lagi." });
+        return;
+      }
+      setReport({ deliveryId: d.id, state: "sent" });
+    } catch {
+      setReport({ deliveryId: d.id, state: "error", message: "Tidak dapat terhubung. Periksa koneksi lalu coba lagi." });
+    }
+  }
 
   function openDecision(delivery: PublicDelivery, mode: "approve" | "revision") {
     setDecisionDialog({ delivery, mode });
@@ -232,25 +259,41 @@ function DeliveriesSection({ view, onDecided }: { view: TrackingView; onDecided:
             <div key={d.at} className="rounded-xl border border-line/70 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-navy">
-                  Pengajuan #{i + 1}
+                  <span data-testid="delivery-version">{versionLabel(purposeOfStage(d.stage), i + 1)}</span>
                   {i === view.deliveries.length - 1 && (
                     <span className="rounded-full bg-teal/10 px-2 py-0.5 text-[11px] font-medium text-teal">Terbaru</span>
                   )}
                   {DECISION_BADGE[d.decision] && (
                     <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-medium", DECISION_BADGE[d.decision]!.className)}>
-                      {DECISION_BADGE[d.decision]!.label}
+                      {DECISION_BADGE[d.decision]!.label}{d.decisionVia === "whatsapp" ? " · via WhatsApp" : ""}
                     </span>
                   )}
                 </p>
                 <p className="text-[12px] text-ink-3">{formatDateTime(d.at)}</p>
               </div>
+              {d.question && (
+                <p className="mt-2 rounded-lg bg-teal/5 px-3 py-2 text-[13px] text-ink" data-testid="delivery-question">
+                  <span className="font-medium text-teal">Pertanyaan dari PIC:</span> {d.question}
+                </p>
+              )}
               {d.decision === "revision_requested" && d.decisionNote && (
                 <p className="mt-2 rounded-lg bg-warn/5 px-3 py-2 text-[13px] text-ink">
                   <span className="font-medium text-warn">Catatan revisi Anda{d.decisionAt ? ` (${formatDateTime(d.decisionAt)})` : ""}:</span> {d.decisionNote}
                 </p>
               )}
+              {d.externalLink && (
+                <p className="mt-2 text-[13px] text-ink" data-testid="delivery-external-link">
+                  <span className="text-ink-2">Tautan hasil:</span>{" "}
+                  <a href={d.externalLink} target="_blank" rel="noopener noreferrer nofollow" referrerPolicy="no-referrer" className="break-all font-medium text-teal hover:underline">{d.externalLink}</a>
+                </p>
+              )}
               {!d.files.length && !d.links.length ? (
-                <p className="mt-2 text-[12px] text-ink-3">Tidak ada berkas yang tercatat untuk pengajuan ini.</p>
+                !d.externalLink && (
+                  <p className="mt-2 rounded-lg bg-subtle/60 px-3 py-2 text-[13px] text-ink-2" data-testid="delivery-no-files">
+                    Hasil untuk pengajuan ini dikirim langsung oleh PIC{d.channel && SENT_VIA[d.channel] ? ` lewat ${SENT_VIA[d.channel]}` : ""} — tidak ada file yang disimpan di halaman ini.
+                    {d.decision === "awaiting" ? " Periksa pesan dari PIC, lalu beri tanggapan di bawah." : ""}
+                  </p>
+                )
               ) : (
                 <ul className="mt-3 flex flex-col gap-2">
                   {d.files.map((f) => {
@@ -312,6 +355,20 @@ function DeliveriesSection({ view, onDecided }: { view: TrackingView; onDecided:
                     </li>
                   ))}
                 </ul>
+              )}
+              {i === view.deliveries.length - 1 && !view.isClosed && (
+                <div className="mt-2 text-[12.5px]" data-testid="file-problem">
+                  {report?.deliveryId === d.id && report.state === "sent" ? (
+                    <p className="text-teal">Laporan terkirim ke PIC lewat tab Diskusi. PIC akan mengecek dan mengirim ulang filenya.</p>
+                  ) : (
+                    <>
+                      <button type="button" onClick={() => void reportProblem(d, versionLabel(purposeOfStage(d.stage), i + 1))} disabled={report?.deliveryId === d.id && report.state === "sending"} className="font-medium text-ink-2 underline decoration-dotted underline-offset-2 hover:text-bad disabled:opacity-60">
+                        File tidak bisa dibuka atau tidak ditemukan?
+                      </button>
+                      {report?.deliveryId === d.id && report.state === "error" && <span role="alert" className="ml-2 text-bad">{report.message}</span>}
+                    </>
+                  )}
+                </div>
               )}
               {d.decision === "awaiting" && (
                 <div className="mt-3 flex flex-wrap gap-2 border-t border-line/70 pt-3">

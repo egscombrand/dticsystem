@@ -1,7 +1,7 @@
 import "server-only";
 import { AppError } from "@/lib/server/errors";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
-import { findOrderForTracking, getPublicDeliveries, getPublicHistory, getPublicQcEvents, isPublicDeliveryEvent, listPicNames, type PublicDelivery } from "@/lib/server/repositories/orders";
+import { findOrderForTracking, getPublicDeliveries, getPublicHistory, getPublicQcEvents, isPublicDeliveryEvent, latestDeliveryEventId, listPicNames, type PublicDelivery } from "@/lib/server/repositories/orders";
 import { applyWorkflowAction } from "@/lib/server/repositories/qc";
 import { getDeadlineAgreement, requesterRespond, type DeadlineAgreementView } from "@/lib/server/repositories/deadline-agreement";
 import { pendingChange } from "@/lib/deadline-agreement";
@@ -95,7 +95,8 @@ export async function trackOrder(request: Request, rawOrderNumber: string): Prom
     // ACC Manager sudah memindahkan order.status ke 'awaiting_requester' (lihat applyWorkflowAction), tapi
     // itu TIDAK membuktikan pemohon sudah menerima apa pun untuk diperiksa.
     awaitingSubmissionToRequester: !closed && order.status === "awaiting_requester" && order.qc_status === "approved" && !submitted,
-    deliveries,
+    // Pekerjaan sudah ditutup: pengajuan yang belum ditanggapi tidak lagi meminta keputusan (tanpa tombol Setujui/Revisi).
+    deliveries: closed ? deliveries.map((d) => (d.decision === "awaiting" ? { ...d, decision: "closed" as const } : d)) : deliveries,
     deadlineAgreement: publicAgreement(agreement!, closed),
   };
 }
@@ -163,6 +164,8 @@ export async function submitRequesterDecision(
   if (!order) throw new AppError("Nomor order tidak ditemukan. Periksa kembali nomor yang Anda terima saat pengajuan.", 404);
 
   if (!(await isPublicDeliveryEvent(order.id, input.deliveryId))) throw new AppError("Pengajuan tidak ditemukan atau sudah tidak berlaku. Muat ulang halaman lalu coba lagi.", 404);
+  // Keputusan hanya untuk pengajuan TERBARU — pengajuan lama sudah digantikan (mis. PIC mengirim ulang).
+  if ((await latestDeliveryEventId(order.id)) !== input.deliveryId) throw new AppError("Pengajuan ini sudah digantikan pengajuan yang lebih baru. Muat ulang halaman lalu tanggapi pengajuan terbaru.", 409);
 
   const needsRevision = input.decision === "revision";
   const rawNote = (input.note ?? "").trim();

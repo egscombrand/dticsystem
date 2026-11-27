@@ -217,3 +217,36 @@ describe("melengkapi pengiriman kosong", () => {
     expect(check("record_delivery", { status: "in_progress", qcStatus: "none", requesterDecision: "approved", lastDeliveryEmpty: true }, pic, { confirmSent: true }).ok).toBe(false);
   });
 });
+
+describe("pesan revisi menyebut pihak yang meminta", () => {
+  it("revisi dari pemohon → 'Pemohon meminta revisi'; dari Manager → 'Manager meminta revisi'", () => {
+    const byRequester = check("record_delivery", ctx({ status: "internal_revision", qcStatus: "revision", requesterDecision: "revision_requested" }), pic, { confirmSent: true });
+    expect(byRequester).toMatchObject({ ok: false, status: 409 });
+    expect(!byRequester.ok && byRequester.message).toMatch(/^Pemohon meminta revisi/);
+    const byManager = check("record_delivery", ctx({ status: "internal_revision", qcStatus: "revision" }), pic, { confirmSent: true });
+    expect(!byManager.ok && byManager.message).toMatch(/^Manager meminta revisi/);
+  });
+});
+
+describe("hasil final wajib terdokumentasi", () => {
+  const sent = (extra: { stage?: string | null; hasAttachments?: boolean; note?: string }) =>
+    checkWorkflowAction({ action: "record_delivery", ctx: ctx(), actor: pic, confirmSent: true, ...extra });
+  it("final tanpa file/link & tanpa alasan ditolak; dengan alasan ≥ 10 karakter atau dengan file diterima", () => {
+    expect(sent({ stage: "final", hasAttachments: false })).toMatchObject({ ok: false, status: 422, field: "note" });
+    expect(sent({ stage: "final", hasAttachments: false, note: "pendek" }).ok).toBe(false);
+    expect(sent({ stage: "final", hasAttachments: false, note: "File dikirim langsung di WhatsApp" }).ok).toBe(true);
+    expect(sent({ stage: "final", hasAttachments: true }).ok).toBe(true);
+  });
+  it("draf tanpa file tetap boleh (mis. draf dikirim langsung di WA)", () => {
+    expect(sent({ stage: "draft", hasAttachments: false }).ok).toBe(true);
+  });
+});
+
+describe("pemohon melaporkan file tidak bisa dibuka", () => {
+  it("kirim ulang DENGAN file diizinkan walau masih menunggu keputusan; tanpa file tetap ditolak", () => {
+    const c = ctx({ status: "awaiting_requester", requesterDecision: "awaiting", requesterReportedProblem: true });
+    expect(checkWorkflowAction({ action: "record_delivery", ctx: c, actor: pic, confirmSent: true, hasAttachments: true }).ok).toBe(true);
+    expect(checkWorkflowAction({ action: "record_delivery", ctx: c, actor: pic, confirmSent: true, hasAttachments: false }).ok).toBe(false);
+    expect(checkWorkflowAction({ action: "record_delivery", ctx: { ...c, requesterReportedProblem: false }, actor: pic, confirmSent: true, hasAttachments: true }).ok).toBe(false);
+  });
+});

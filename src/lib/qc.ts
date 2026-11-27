@@ -65,6 +65,9 @@ export type WorkflowEventKind =
 
 export type WorkflowAction = "submit_qc" | "withdraw_qc" | "approve_qc" | "request_revision" | "request_access" | "record_delivery" | "record_feedback" | "complete";
 
+/** Tombol utama PIC untuk upload hasil lalu memilih tujuan (Manager untuk QC — opsional — atau langsung pemohon). */
+export const HANDOVER_BUTTON_LABEL = "Upload & Serahkan Hasil";
+
 export const ACTION_LABEL: Record<WorkflowAction, string> = {
   submit_qc: "Ajukan QC",
   withdraw_qc: "Tarik Pengajuan QC",
@@ -110,6 +113,8 @@ export type QcContext = {
   requesterDecision: RequesterDecision;
   /** Pengiriman terakhir ke pemohon tercatat TANPA file/link hasil — boleh dilengkapi sebelum pemohon memutuskan. */
   lastDeliveryEmpty?: boolean;
+  /** Pemohon melaporkan file kiriman terakhir tidak bisa dibuka/ditemukan — PIC boleh mengirim ulang DENGAN file. */
+  requesterReportedProblem?: boolean;
 };
 
 /** Pengiriman terakhir ke pemohon (delivery_recorded) tidak memuat file, link hasil, maupun tautan. Murni dari riwayat. */
@@ -156,6 +161,8 @@ export const HANDOVER_CHANNEL_LABEL: Record<HandoverChannel, string> = {
 /** Dipilih manual oleh pengguna di dropdown Media Penyerahan — "dtic_nexus" dikeluarkan (lihat catatan di atas). */
 export const SELECTABLE_HANDOVER_CHANNELS = HANDOVER_CHANNELS.filter((c) => c !== "dtic_nexus");
 export const EXTERNAL_NOTE_MIN = 3;
+/** Hasil final tanpa file/link di sistem: alasan wajib (mis. "File dikirim langsung di WhatsApp"). */
+export const FINAL_NO_FILE_REASON_MIN = 10;
 
 /**
  * Informasi minimum per metode penyerahan (dipakai server & UI). null = lengkap.
@@ -173,6 +180,8 @@ export function handoverProblem(input: { method: HandoverMethod; fileCount: numb
   return null;
 }
 
+/** Siapa yang meminta revisi terakhir — pesan penolakan menyebut pihak yang benar (bukan selalu "Manager"). */
+const revisionBy = (ctx: QcContext) => (ctx.requesterDecision === "revision_requested" ? "Pemohon" : "Manager");
 const isQcRole = (r: Role) => r === "manager" || r === "super_admin";
 /** PIC pekerjaan (Staff yang ditugaskan) atau Super Admin. */
 const isPicActor = (a: QcActor) => a.role === "super_admin" || (a.role === "staff" && a.isAssignee);
@@ -196,7 +205,7 @@ export function completionNeedsNote(ctx: QcContext): boolean {
   return ctx.requesterDecision !== "approved";
 }
 
-export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcContext; actor: QcActor; note?: string | null; confirmSent?: boolean; /** Hanya record_delivery: permintaan ini membawa file/link hasil. */ hasAttachments?: boolean }): ActionCheck {
+export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcContext; actor: QcActor; note?: string | null; confirmSent?: boolean; /** Hanya record_delivery: permintaan ini membawa file/link hasil. */ hasAttachments?: boolean; /** Hanya record_delivery: tahap yang dikirim (draft/revision/final). */ stage?: string | null }): ActionCheck {
   const { action, ctx, actor } = input;
   const note = input.note?.trim() ?? "";
   if (ctx.status === "completed" || ctx.status === "cancelled") return { ok: false, status: 409, message: "Pekerjaan sudah selesai atau dibatalkan." };
@@ -209,7 +218,7 @@ export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcCont
       // diulang. Langkah berikutnya adalah mengajukan hasil yang sudah disetujui ke Pemohon (record_delivery),
       // bukan menampilkan "Ke Manager" lagi sebagai pilihan tujuan di dialog Ajukan QC.
       if (ctx.qcStatus === "approved") return { ok: false, status: 409, message: "Manager sudah menyetujui hasil ini. Ajukan ke Pemohon, bukan ke Manager lagi." };
-      if (ctx.status === "internal_revision") return { ok: false, status: 409, message: "Manager meminta revisi. Tekan Perbaiki Hasil, lalu ajukan kembali setelah diperbaiki." };
+      if (ctx.status === "internal_revision") return { ok: false, status: 409, message: `${revisionBy(ctx)} meminta revisi. Tekan Perbaiki Hasil, lalu ajukan kembali setelah diperbaiki.` };
       if (!HANDOVER.includes(ctx.status)) return { ok: false, status: 409, message: "Hasil dapat diajukan setelah pekerjaan mulai dikerjakan." };
       // Hasil SUDAH diajukan ke pemohon (record_delivery) dan belum/sudah diputuskan — PIC sudah menempuh
       // jalurnya untuk pengajuan ini, tidak boleh SEKALIGUS mengajukan ke Manager juga (dua jalur berjalan
@@ -234,18 +243,22 @@ export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcCont
     case "record_delivery":
       if (!isPicActor(actor)) return { ok: false, status: 403, message: "Hanya PIC pekerjaan ini yang dapat mencatat pengiriman." };
       if (ctx.status === "pending_confirmation") return { ok: false, status: 409, message: "Hasil sedang menunggu pemeriksaan Manager. Tarik pengajuan QC bila ingin mengirim langsung ke pemohon." };
-      if (ctx.status === "internal_revision") return { ok: false, status: 409, message: "Manager meminta revisi. Tekan Perbaiki Hasil lebih dulu." };
+      if (ctx.status === "internal_revision") return { ok: false, status: 409, message: `${revisionBy(ctx)} meminta revisi. Tekan Perbaiki Hasil lebih dulu.` };
       if (!HANDOVER.includes(ctx.status)) return { ok: false, status: 409, message: "Pengiriman dicatat setelah pekerjaan mulai dikerjakan." };
       // Sudah diajukan & belum ada keputusan pemohon — TIDAK boleh mengajukan lagi (pengajuan ganda) sampai
       // pemohon menyetujui atau meminta revisi. Pemohon SUDAH menyetujui — tidak relevan lagi, lanjut ke
       // penyelesaian. Ini pengecekan NYATA dari riwayat peristiwa, bukan sekadar status order yang tidak
       // berubah saat pengiriman dicatat (lihat deriveRequesterDecision).
       // Pengecualian: pengiriman sebelumnya KOSONG (tanpa file/link) boleh dilengkapi — tetapi hanya dengan membawa file/link.
-      if (ctx.requesterDecision === "awaiting" && !(ctx.lastDeliveryEmpty && input.hasAttachments !== false)) {
-        return { ok: false, status: 409, message: ctx.lastDeliveryEmpty ? "Pengiriman sebelumnya tidak memuat file. Lampirkan file atau link hasil untuk melengkapinya." : "Hasil sudah diajukan kepada pemohon dan sedang menunggu keputusan. Tidak dapat mengajukan lagi sebelum ada keputusan." };
+      if (ctx.requesterDecision === "awaiting" && !((ctx.lastDeliveryEmpty || ctx.requesterReportedProblem) && input.hasAttachments !== false)) {
+        return { ok: false, status: 409, message: ctx.lastDeliveryEmpty ? "Pengiriman sebelumnya tidak memuat file. Lampirkan file atau link hasil untuk melengkapinya." : ctx.requesterReportedProblem ? "Pemohon melaporkan file tidak bisa dibuka. Lampirkan ulang file atau link hasil untuk mengirim ulang." : "Hasil sudah diajukan kepada pemohon dan sedang menunggu keputusan. Tidak dapat mengajukan lagi sebelum ada keputusan." };
       }
       if (ctx.requesterDecision === "approved") return { ok: false, status: 409, message: "Pemohon sudah menyetujui hasil ini. Lanjutkan ke Selesaikan Pekerjaan, bukan mengajukan lagi." };
       if (input.confirmSent !== true) return { ok: false, status: 422, message: "Konfirmasi bahwa hasil benar-benar sudah dikirim kepada pemohon.", field: "confirmSent" };
+      // Hasil FINAL harus terdokumentasi: lampirkan file/link, atau jelaskan mengapa tidak ada.
+      if (input.stage === "final" && input.hasAttachments === false && note.length < FINAL_NO_FILE_REASON_MIN) {
+        return { ok: false, status: 422, message: `Hasil final harus melampirkan file atau link hasil. Bila memang tidak ada file di sistem, tulis alasannya di catatan (minimal ${FINAL_NO_FILE_REASON_MIN} karakter), mis. "File dikirim langsung di WhatsApp karena ukurannya besar".`, field: "note" };
+      }
       return { ok: true };
     case "record_feedback":
       // Dicatat oleh PIC (mis. dari WhatsApp) ATAU langsung oleh pemohon lewat Riwayat Request publik.
@@ -263,7 +276,7 @@ export function checkWorkflowAction(input: { action: WorkflowAction; ctx: QcCont
         return { ok: false, status: 409, message: isQcRole(actor.role) && !actor.isAssignee ? "Hasil masih menunggu pemeriksaan. Setujui atau minta revisi lebih dulu." : "Hasil masih menunggu pemeriksaan Manager. Tunggu keputusan Manager atau tarik pengajuan QC." };
       }
       if (ctx.status === "internal_revision" && !(isQcRole(actor.role) && !actor.isAssignee)) {
-        return { ok: false, status: 409, message: "Manager meminta revisi untuk pekerjaan ini. Perbaiki hasil lebih dulu, atau minta Manager menutup pekerjaan." };
+        return { ok: false, status: 409, message: `${revisionBy(ctx)} meminta revisi untuk pekerjaan ini. Perbaiki hasil lebih dulu, atau minta Manager menutup pekerjaan.` };
       }
       if (!HANDOVER.includes(ctx.status) && ctx.status !== "internal_revision") return { ok: false, status: 409, message: "Pekerjaan dapat diselesaikan setelah mulai dikerjakan." };
       if (completionNeedsNote(ctx) && note.length < COMPLETION_NOTE_MIN) {

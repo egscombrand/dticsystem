@@ -1,6 +1,6 @@
 import { canAccessOrder, requireSession } from "@/lib/server/auth";
 import { can } from "@/lib/auth/permissions";
-import { AlarmClock, BellOff, CalendarClock, ExternalLink, FileCheck2, Highlighter, KeyRound, MessageSquare, FileText, ListChecks, Paperclip, Pencil, Send, ShieldCheck, Undo2, Users } from "lucide-react";
+import { AlarmClock, AlertTriangle, BellOff, CalendarClock, ExternalLink, FileCheck2, Highlighter, KeyRound, MessageSquare, FileText, ListChecks, Paperclip, Pencil, Send, ShieldCheck, Undo2, Users } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { after, connection } from "next/server";
@@ -18,6 +18,11 @@ import type { WaContext } from "@/lib/smart-whatsapp";
 import { ResultFiles, type ResultFileView } from "@/components/orders/result-files";
 import { ReviewCenter } from "@/components/review/review-center";
 import { FinalResult } from "@/components/orders/final-result";
+import { CorrectionTimeline } from "@/components/orders/correction-timeline";
+import { publicAppUrl } from "@/lib/telegram";
+import { listWaEvidence } from "@/lib/server/repositories/wa-evidence";
+import { openFileReport } from "@/lib/server/repositories/attention";
+import { correctionTimeline, lastApprovalViaWhatsapp, purposeOfStage, reminderDue } from "@/lib/wa-correction";
 import { finalResultStatus, latestHandover } from "@/lib/final-result";
 import { ChatPanel } from "@/components/tracking/collab/chat-panel";
 import { awaitingPicClosure, latestResultIds, latestResultLinkIds, resultFileHistory, resultLinksUsed, RESULT_STAGE_LABEL, type ResultStage } from "@/lib/result-status";
@@ -47,7 +52,7 @@ import { availableWorkflowActions, completionNeedsNote, deriveRequesterDecision,
 import { UUID_RE } from "@/lib/server/http";
 import { listTeamMemberOptions } from "@/lib/server/repositories/master-data";
 import { getOrderDetail, listOrderActivity } from "@/lib/server/repositories/orders";
-import { deliveryStatusOf, getQcStatus, hasContactedRequester, listActiveManagerNames, listWorkflowEvents } from "@/lib/server/repositories/qc";
+import { deliveryStatusOf, getQcStatus, hasContactedRequester, listActiveManagers, listWorkflowEvents } from "@/lib/server/repositories/qc";
 import { getMemberWorkloads } from "@/lib/server/repositories/workload";
 import { isFinishedStatus, isOverdue, STATUS_META, type OrderStatus, type StatusTone } from "@/lib/status";
 import { formatWhatsappDisplay } from "@/lib/whatsapp";
@@ -59,7 +64,7 @@ export const metadata: Metadata = { title: "Detail Pekerjaan" };
 const NEXT_STEP: Record<OrderStatus, string> = {
   submitted: "Pekerjaan ini belum memiliki PIC. Manager atau Super Admin perlu menetapkan PIC lebih dulu.",
   assigned: "Pelajari brief dan bahan referensi, lalu mulai kerjakan.",
-  in_progress: "Pelajari brief dan siapkan hasil sesuai spesifikasi. Setelah hasil siap, ajukan QC atau selesaikan pekerjaan.",
+  in_progress: "Pelajari brief dan siapkan hasil sesuai spesifikasi. Setelah hasil siap, tekan Upload & Serahkan Hasil — ke Manager untuk QC (opsional) atau langsung ke pemohon.",
   pending_confirmation: "Pekerjaan sedang menunggu pemeriksaan Manager.",
   internal_revision: "Tinjau catatan Manager dan perbaiki hasil.",
   // Placeholder — awaiting_requester SELALU ditentukan oleh nextStepText() di bawah (bukan dibaca langsung
@@ -138,14 +143,14 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
   });
   // Semua kueri yang hanya butuh id berjalan BERSAMAAN dengan pengecekan akses & detail order (sebelumnya berurutan:
   // akses -> detail -> sinkronisasi -> 12 kueri). Pengecekan akses tetap menentukan 404 sebelum data apa pun dipakai.
-  const [allowed, order, qcStatus, events, audit, managerNames, results, contacted, resultLinks, driveSyncState, driveLog, agreement, driveActive] = await Promise.all([
+  const [allowed, order, qcStatus, events, audit, managers, results, contacted, resultLinks, driveSyncState, driveLog, agreement, driveActive, waEvidence, fileReport] = await Promise.all([
     canAccessOrder(session, id),
     getOrderDetail(id),
     getQcStatus(id),
     listWorkflowEvents(id),
     // Perubahan PIC/deadline beserta alasannya hanya untuk role yang melihat seluruh order.
     viewAll ? listOrderActivity(id) : Promise.resolve([]),
-    listActiveManagerNames(),
+    listActiveManagers(),
     listResultFiles(id),
     hasContactedRequester(id, session.userId),
     listResultLinks(id),
@@ -154,12 +159,16 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
     getDeadlineAgreement(id),
     // File besar (di atas batas sistem) diunggah langsung ke Google Drive — hanya bila integrasi Drive aktif.
     isDriveActiveForUploads().catch(() => false),
+    // Screenshot balasan WA pemohon (Alur Koreksi via WA).
+    listWaEvidence(id),
+    // Pemohon menekan "File tidak bisa dibuka?" setelah kiriman terakhir.
+    openFileReport(id),
   ]);
   timer.mark("kueri-utama");
   // Staff yang tidak ditugaskan menerima 404 (tidak mengungkap keberadaan order).
   if (!allowed || !order) notFound();
   const [members, workloads] = await Promise.all([
-    listTeamMemberOptions(order.teamId),
+    listTeamMemberOptions(order.teamId, { includeTest: order.isTest }),
     canAssign && order.teamId ? getMemberWorkloads(order.teamId) : Promise.resolve([]),
   ]);
   timer.mark("tim");
@@ -176,8 +185,22 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
   );
   const requesterDecision = deriveRequesterDecision(events.map((e) => ({ kind: e.kind, at: e.at, needsRevision: e.needsRevision })));
   const finalHandover = latestHandover(events);
+  // Alur Koreksi via WA: versi kiriman berikutnya, linimasa, dan pengingat bila pemohon belum menanggapi ≥ 2 hari kerja
+  // (dihitung dari kiriman terakhir, atau dari pengingat terakhir setelahnya).
+  const deliveries = events.filter((e) => e.kind === "delivery_recorded").sort((a, b) => (a.at < b.at ? -1 : 1));
+  const lastDelivery = deliveries.at(-1);
+  const lastReminder = lastDelivery ? events.filter((e) => e.kind === "whatsapp_opened" && e.detail.template === "review_reminder" && e.at > lastDelivery.at).sort((a, b) => (a.at < b.at ? -1 : 1)).at(-1) : undefined;
+  const correctionItems = correctionTimeline(events);
+  const managerNames = managers.map((m) => m.name);
+  // QC menunggu Manager: PIC dapat mengabari Manager (yang nomornya diisi Super Admin) via WA — catatan pengajuan ikut.
+  const lastQcSubmit = events.filter((e) => e.kind === "qc_submitted").sort((a, b) => (a.at < b.at ? -1 : 1)).at(-1);
+  const managerContacts = managers.filter((m): m is { name: string; whatsapp: string } => !!m.whatsapp);
+  const reminder =
+    lastDelivery && order && order.status === "awaiting_requester" && requesterDecision === "awaiting" && reminderDue(new Date((lastReminder ?? lastDelivery).at), new Date())
+      ? { sentAt: lastDelivery.at, version: deliveries.length, purpose: purposeOfStage(lastDelivery.stage) }
+      : null;
   const lastDeliveryEmpty = lastDeliveryIsEmpty(events.map((e) => ({ kind: e.kind, at: e.at, link: e.link, detail: e.detail })));
-  const ctx = { status: order.status, qcStatus, requesterDecision, lastDeliveryEmpty };
+  const ctx = { status: order.status, qcStatus, requesterDecision, lastDeliveryEmpty, requesterReportedProblem: !!fileReport };
   const actions = availableWorkflowActions(ctx, { role: session.role, isAssignee });
   const delivery = deliveryStatusOf(events);
   const fileIdsOf = (e: { detail: Record<string, unknown> }) => (Array.isArray(e.detail.resultFileIds) ? (e.detail.resultFileIds as string[]) : []);
@@ -284,7 +307,10 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
           <nav aria-label="Breadcrumb" className="text-[13px] text-ink-2">
             <Link href="/dtic/orders" className="hover:text-accent hover:underline">Pengelolaan Pekerjaan</Link> <span aria-hidden="true">/</span> <span>Detail Pekerjaan</span>
           </nav>
-          <p className="mt-2 font-mono text-sm text-ink-2">{order.orderNumber}</p>
+          <p className="mt-2 flex flex-wrap items-center gap-2 font-mono text-sm text-ink-2">
+            {order.orderNumber}
+            {order.isTest && <span className="rounded-full bg-brand-violet-soft px-2 py-0.5 font-sans text-[12px] font-semibold text-brand-violet" data-testid="test-badge" title="Pengajuan uji — bukan pekerjaan sungguhan">UJI</span>}
+          </p>
           <h1 className="mt-1 text-2xl leading-tight font-semibold break-words text-ink sm:text-[28px]">{order.title}</h1>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <StatusBadge status={order.status} />
@@ -387,7 +413,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
                     orderNumber={order.orderNumber}
                     senderName={session.name}
                     reviewed={qcStatus === "approved" || requesterDecision !== "none"}
-                    deliveryEmpty={requesterDecision === "awaiting" && lastDeliveryEmpty}
+                    deliveryEmpty={requesterDecision === "awaiting" && (lastDeliveryEmpty || !!fileReport)}
                     actions={actions}
                     qcStatus={qcStatus}
                     requester={{ name: order.requesterName, whatsapp: order.requesterWhatsapp }}
@@ -400,6 +426,12 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
                     defaultResultIds={latestResultIds(events)}
                     resultLinks={resultLinks}
                     defaultResultLinkIds={latestResultLinkIds(events)}
+                    deliveryCount={deliveries.length}
+                    managerContacts={managerContacts}
+                    qcNote={lastQcSubmit?.summary ?? null}
+                    appUrl={publicAppUrl(process.env) ?? ""}
+                    fileReported={!!fileReport}
+                    reminder={reminder}
                   />
                 )}
                 {statusActions.some((t) => t.to === "cancelled" || t.to === "on_hold") && (
@@ -474,7 +506,7 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
             <div role="status" className="rounded-2xl border border-[#fbe2b8] bg-warn-soft p-5" data-testid="qc-access-note">
               <p className="flex items-center gap-2 text-base font-semibold text-warn"><KeyRound className="size-5" aria-hidden="true" /> Manager meminta file atau akses hasil</p>
               <p className="mt-2 text-[15px] leading-relaxed break-words whitespace-pre-wrap text-ink">{accessRequest.summary}</p>
-              <p className="mt-1 text-[13px] text-ink-2">{accessRequest.actorName ?? "Manager"} · {formatDateTime(accessRequest.at)} · Lengkapi file/akses lalu ajukan QC kembali.</p>
+              <p className="mt-1 text-[13px] text-ink-2">{accessRequest.actorName ?? "Manager"} · {formatDateTime(accessRequest.at)} · Lengkapi file/akses lalu serahkan hasil kembali.</p>
             </div>
           )}
 
@@ -488,14 +520,31 @@ async function OrderDetailContent({ params }: { params: PageProps<"/dtic/orders/
             </div>
           )}
 
+          {fileReport && !finished && (
+            <div role="alert" className="flex items-start gap-3 rounded-2xl border border-[#fbd5d1] bg-bad-soft p-4" data-testid="file-problem-report">
+              <AlertTriangle className="mt-0.5 size-5 shrink-0 text-bad" aria-hidden="true" />
+              <div className="text-[15px] text-ink">
+                <p className="font-semibold text-bad">Pemohon melaporkan file tidak bisa dibuka atau tidak ditemukan</p>
+                <p className="mt-1 text-sm text-ink-2">Dilaporkan {formatDateTime(fileReport.at)} lewat Riwayat. Periksa file hasil di bawah, lalu kirim ulang lewat <strong>Upload &amp; Serahkan Hasil</strong> dan kabari pemohon di WhatsApp.</p>
+              </div>
+            </div>
+          )}
+
           {/* Hasil akhir: apa yang diminta ↔ apa yang benar-benar diserahkan (dokumentasi hasil kerja pekerjaan ini). */}
           <FinalResult
             requested={{ designType: order.designType, title: order.title }}
             handover={finalHandover}
             files={finalHandover ? results.filter((r) => finalHandover.fileIds.includes(r.id)).map((r) => ({ id: r.id, fileName: r.fileName, mimeType: r.mimeType, fileSize: r.fileSize })) : []}
             links={finalHandover ? resultLinks.filter((l) => finalHandover.linkIds.includes(l.id)).map((l) => ({ id: l.id, title: l.title, url: l.url })) : []}
-            status={finalResultStatus({ status: order.status, qcStatus, requesterDecision })}
+            status={finalResultStatus({ status: order.status, qcStatus, requesterDecision, approvedViaWhatsapp: lastApprovalViaWhatsapp(events) })}
             completedAt={order.completedAt}
+          />
+
+          <CorrectionTimeline
+            items={correctionItems}
+            fileNames={Object.fromEntries(results.map((r) => [r.id, r.fileName]))}
+            linkTitles={Object.fromEntries(resultLinks.map((l) => [l.id, l.title]))}
+            evidence={Object.fromEntries(waEvidence.map((w) => [w.id, { fileName: w.fileName }]))}
           />
 
           {/* Deskripsi dari Pemohon: sumber utama pemahaman PIC (field brief_rich/brief dari form pengajuan), ditampilkan sekali. */}

@@ -27,6 +27,8 @@ export const WA_TEMPLATES = [
   "completed",
   "on_hold",
   "follow_up",
+  /** Pengingat dari Alur Koreksi via WA (tombol "Ingatkan via WA"; pesannya disusun src/lib/wa-correction.ts). */
+  "review_reminder",
 ] as const;
 export type WaTemplate = (typeof WA_TEMPLATES)[number];
 
@@ -43,6 +45,7 @@ export const WA_TEMPLATE_LABEL: Record<WaTemplate, string> = {
   completed: "Pekerjaan selesai",
   on_hold: "Pekerjaan tertunda / kendala",
   follow_up: "Tindak lanjut setelah hasil dikirim",
+  review_reminder: "Pengingat tanggapan pemohon",
 };
 
 /** Konteks pekerjaan yang dibaca dari data aktual (lihat buildWaContext di halaman detail). */
@@ -256,6 +259,10 @@ export function composeWaMessage(t: WaTemplate, d: WaData, c: Pick<WaContext, "s
       p.push(`Kami ingin memberikan informasi terkait pekerjaan ${job}.`, "",
         `Saat ini, pekerjaan mengalami kendala berupa ${inputs.holdReason.trim().replace(/[.\s]+$/, "") || "…"}. Kami sedang menindaklanjuti kendala tersebut dan akan memberikan informasi lanjutan setelah ada perkembangan.`, "",
         "Mohon pengertiannya, Kak. Terima kasih atas kesabaran dan kerja samanya.");
+      break;
+    case "review_reminder":
+      p.push(`Mau mengingatkan, hasil pekerjaan ${job} sudah kami kirim dan masih menunggu tanggapan Kakak.`, "",
+        "Balas *OK* kalau sudah sesuai, atau tulis koreksinya ya, Kak. Terima kasih!");
       break;
     case "follow_up":
       p.push(`Kami ingin memastikan apakah hasil pekerjaan ${job} sudah dapat diakses dengan baik.`, "",

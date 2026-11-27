@@ -64,6 +64,8 @@ export const workflowActionSchema = z.discriminatedUnion("action", [
     resultFileIds,
     resultLinkIds,
     note: text("Catatan pengiriman", 1000),
+    /** Alur Koreksi via WA: pertanyaan/arahan PIC untuk pemohon (ikut di pesan WA & tampil di Riwayat pemohon). */
+    question: text("Pertanyaan untuk pemohon", 500),
     sentAt: z.iso.datetime({ offset: true, error: "Waktu pengiriman tidak valid." }).optional(),
     requestKey,
   }),
@@ -71,6 +73,10 @@ export const workflowActionSchema = z.discriminatedUnion("action", [
     action: z.literal("record_feedback"),
     needsRevision: z.boolean({ error: "Tentukan apakah pemohon meminta revisi." }),
     note: z.string({ error: "Ringkasan masukan pemohon wajib diisi." }).trim().min(1, "Ringkasan masukan pemohon wajib diisi.").max(1000, "Ringkasan maksimal 1000 karakter."),
+    /** Dari mana balasan pemohon diterima (Alur Koreksi via WA). Pemohon publik selalu "portal" (ditetapkan server). */
+    source: z.enum(["whatsapp", "other"], { error: "Sumber balasan tidak valid." }).optional(),
+    /** Screenshot balasan WA (lampiran kind 'wa_evidence' milik order ini), opsional. */
+    evidenceFileIds: z.array(z.uuid({ error: "Bukti tidak valid." })).max(5, "Maksimal 5 screenshot.").optional(),
     requestKey,
   }),
   z.strictObject({ action: z.literal("complete"), note: text("Catatan penyelesaian", 1000), link: optionalLink, resultFileIds, resultLinkIds, requestKey }),

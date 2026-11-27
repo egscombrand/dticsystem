@@ -33,7 +33,7 @@ describe("resolveFolderChain", () => {
   it("pemanggilan berikutnya memakai cache, sampai kedaluwarsa", async () => {
     const d = fakeDrive(tree);
     const cache: FolderLookupCache = new Map();
-    let t = 1_000;
+    const t = 1_000;
     await resolveFolderChain(d.find, "root", ["a", "b"], cache, () => t);
     await resolveFolderChain(d.find, "root", ["a", "b"], cache, () => t + 1_000);
     expect(d.calls).toHaveLength(2);

@@ -161,7 +161,12 @@ export function MembersManager({ rows, departments, readOnly }: { rows: MasterRo
                   <Fragment key={r.id}>
                     <tr className="align-top">
                       <td className="px-5 py-3.5">
-                        <p className="font-medium text-ink">{str(r.values.fullName)}</p>
+                        <p className="font-medium text-ink">
+                          {str(r.values.fullName)}
+                          {r.values.isTest === true && (
+                            <span data-testid="member-test-badge" title="PIC uji — hanya untuk pengajuan uji, tidak tampil di form pengajuan asli" className="ml-1.5 inline-flex rounded-md bg-brand-violet-soft px-1.5 py-0.5 align-middle text-[11px] font-semibold text-brand-violet">UJI</span>
+                          )}
+                        </p>
                         <p className="text-xs text-ink-3">{r.subtitle}</p>
                       </td>
                       <td className="px-4 py-3.5 text-ink-2">

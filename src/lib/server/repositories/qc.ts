@@ -3,6 +3,7 @@ import type postgres from "postgres";
 import type { Role } from "@/lib/auth/permissions";
 import { checkWorkflowAction, closesWithoutReview, deriveRequesterDecision, lastDeliveryIsEmpty, handoverProblem, type DeliveryStatus, type HandoverChannel, type QcContext, type QcStatus, type WorkflowEventKind } from "@/lib/qc";
 import { sql } from "@/lib/server/db";
+import { FILE_PROBLEM_MARKER } from "@/lib/wa-correction";
 import { AppError, NotFoundError } from "@/lib/server/errors";
 import { enqueueOrderNotification } from "@/lib/server/repositories/notifications";
 import type { OrderStatus } from "@/lib/status";
@@ -44,9 +45,10 @@ export async function getQcStatus(orderId: string): Promise<QcStatus | null> {
 }
 
 /** Nama Manager aktif (penerima pengajuan QC). Pengajuan ditujukan ke peran Manager, bukan satu orang tertentu. */
-export async function listActiveManagerNames(): Promise<string[]> {
-  const rows = await sql()<{ full_name: string }[]>`select full_name from app_users where role = 'manager' and is_active order by full_name`;
-  return rows.map((r) => r.full_name);
+/** Manager aktif beserta nomor WhatsApp-nya (bila diisi Super Admin) — untuk "Kabari Manager via WA". */
+export async function listActiveManagers(): Promise<{ name: string; whatsapp: string | null }[]> {
+  const rows = await sql()<{ full_name: string; whatsapp: string | null }[]>`select full_name, whatsapp from app_users where role = 'manager' and is_active order by full_name`;
+  return rows.map((r) => ({ name: r.full_name, whatsapp: r.whatsapp }));
 }
 
 /** Jejak penyerahan hasil, QC, masukan pemohon, dan penyelesaian; terbaru dulu. */
@@ -146,10 +148,17 @@ export async function applyWorkflowAction(orderId: string, input: WorkflowAction
       where order_id = ${orderId} and kind in ('delivery_recorded', 'feedback_recorded')`;
     const requesterDecision = deriveRequesterDecision(decisionEvents.map((e) => ({ kind: e.kind, at: e.created_at.toISOString(), needsRevision: e.needs_revision })));
     const lastDeliveryEmpty = lastDeliveryIsEmpty(decisionEvents.map((e) => ({ kind: e.kind, at: e.created_at.toISOString(), link: e.link, detail: e.detail })));
-    const ctx: QcContext = { status: o.status, qcStatus: o.qc_status, requesterDecision, lastDeliveryEmpty };
+    // Pemohon menekan "File tidak bisa dibuka?" setelah kiriman terakhir → kirim ulang (dengan file) diizinkan.
+    const [{ reported }] = await tx<{ reported: boolean }[]>`
+      select exists(
+        select 1 from order_messages m
+        where m.order_id = ${orderId} and m.sender_kind = 'requester' and m.body like ${FILE_PROBLEM_MARKER + "%"}
+          and m.created_at > coalesce((select max(e.created_at) from order_workflow_events e where e.order_id = ${orderId} and e.kind = 'delivery_recorded'), '-infinity'::timestamptz)
+      ) as reported`;
+    const ctx: QcContext = { status: o.status, qcStatus: o.qc_status, requesterDecision, lastDeliveryEmpty, requesterReportedProblem: reported };
     const hasAttachments = input.action === "record_delivery" ? (input.resultFileIds?.length ?? 0) + (input.resultLinkIds?.length ?? 0) > 0 || !!input.link : undefined;
     let note = input.note ?? null;
-    const check = checkWorkflowAction({ action: input.action, ctx, actor: { role: actor.role, isAssignee, isPublicRequester: actor.isPublicRequester }, note, confirmSent: input.action === "record_delivery" ? input.confirmSent : undefined, hasAttachments });
+    const check = checkWorkflowAction({ action: input.action, ctx, actor: { role: actor.role, isAssignee, isPublicRequester: actor.isPublicRequester }, note, confirmSent: input.action === "record_delivery" ? input.confirmSent : undefined, hasAttachments, stage: input.action === "record_delivery" ? (input.stage ?? null) : undefined });
     if (!check.ok) throw new AppError(check.message, check.status, check.field ? { [check.field]: check.message } : undefined);
     // Review Center: persetujuan AKHIR hasil (pemohon tidak minta revisi) ditolak selama masih ada Request Revisi
     // yang belum selesai — berlaku untuk SEMUA jalur (Riwayat Request publik, "Catat Masukan Pemohon" internal).
@@ -235,7 +244,7 @@ export async function applyWorkflowAction(orderId: string, input: WorkflowAction
         // (notify_status_changed) sebagai event terpisah dari "Menunggu QC Manager" — pesan memuat label
         // status "Menunggu Masukan Pemohon" apa adanya, tidak pernah mengklaim persetujuan QC.
         to = "awaiting_requester"; kind = "delivery_recorded"; notify = true;
-        ev = { stage: input.stage ?? null, link: input.link, detail: { afterQc: o.qc_status === "approved", qcStatusAtSend: o.qc_status, sentAt: input.sentAt ?? null, channel: input.channel ?? null, resultFileIds: fileIds, resultLinkIds: linkIds } };
+        ev = { stage: input.stage ?? null, link: input.link, detail: { afterQc: o.qc_status === "approved", qcStatusAtSend: o.qc_status, sentAt: input.sentAt ?? null, channel: input.channel ?? null, resultFileIds: fileIds, resultLinkIds: linkIds, question: input.question ?? null } };
         // Kerapian Drive: file yang dikirim LANGSUNG ke pemohon ikut dipindah dari draf (02_Proses_Pengerjaan)
         // ke Hasil Awal / Revisi-NN — aturan penomoran sama dengan Ajukan QC. Hasil yang sudah disetujui QC
         // sudah dipindah ke Hasil Final saat disetujui, jadi tidak dipindah lagi di sini.
@@ -256,10 +265,19 @@ export async function applyWorkflowAction(orderId: string, input: WorkflowAction
         // sendiri lewat aksi "complete" terpisah. Status TETAP apa adanya di sini — hanya "sudah
         // disetujui pemohon" yang dicatat (dibaca dari peristiwa ini, bukan dari status).
         kind = "feedback_recorded"; ev = { needsRevision: input.needsRevision };
+        {
+          // Alur Koreksi via WA: sumber balasan + screenshot bukti (hanya lampiran 'wa_evidence' milik order ini).
+          const evidence = actor.isPublicRequester ? [] : [...new Set(input.evidenceFileIds ?? [])];
+          if (evidence.length > 0) {
+            const found = await tx<{ id: string }[]>`select id from order_attachments where id in ${tx(evidence)} and order_id = ${orderId} and kind = 'wa_evidence'`;
+            if (found.length !== evidence.length) throw new AppError("Screenshot bukti tidak ditemukan untuk pekerjaan ini. Unggah ulang lalu coba lagi.", 422, { evidenceFileIds: "Bukti tidak valid." });
+          }
+          ev.detail = { source: actor.isPublicRequester ? "portal" : (input.source ?? "other"), evidenceFileIds: evidence };
+        }
         // Persetujuan akhir mencatat VERSI dokumen yang disetujui (Review Center) — hanya info tambahan di detail.
         if (!input.needsRevision) {
           const v = await approvedVersionInfo(tx, orderId);
-          if (v) ev.detail = { approvedDeliveryId: v.deliveryId, approvedVersionNo: v.versionNo };
+          if (v) ev.detail = { ...ev.detail, approvedDeliveryId: v.deliveryId, approvedVersionNo: v.versionNo };
         }
         if (input.needsRevision) { to = "internal_revision"; qc = "revision"; }
         break;

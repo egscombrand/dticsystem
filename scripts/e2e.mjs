@@ -95,6 +95,7 @@ for (const f of (await readdir("supabase/migrations")).filter((x) => x.endsWith(
 // Tiruan Telegram Bot API (loopback). Mode dikendalikan tes: ok | 500 | 401 | badchat.
 const TG_TOKEN = "123456:AAHtestTokenUjiDTIC-abcdefghijklmnop";
 const TG_CHAT = "-1001234567890";
+const E2E_TEST_KEY = "e2e-kunci-data-uji-0123456789abcdef";
 const TG_CHAT_2 = "-1001234567891";
 // Grup yang dikenal tiruan (kunci = chat_id yang dikirim klien). Chat tak dikenal → 400 chat not found.
 const tg = {
@@ -374,6 +375,7 @@ const app = spawn("node_modules/.bin/next", ["start", "-p", String(APP_PORT), "-
     SUBMIT_RATE_LIMIT_WINDOW_SECONDS: "600",
     TELEGRAM_BOT_TOKEN: TG_TOKEN,
     TELEGRAM_CHAT_ID: TG_CHAT,
+    DTIC_TEST_SUBMIT_KEY: E2E_TEST_KEY,
     TELEGRAM_API_BASE: `http://127.0.0.1:${TG_PORT}`,
     // Default: worker mati agar tes deterministik (tick dipanggil manual). E2E_WORKER_LIVE=1: worker sungguhan.
     TELEGRAM_WORKER: process.env.E2E_WORKER_LIVE === "1" ? "on" : "off",
@@ -501,7 +503,7 @@ async function finishViaQc(id, cookie = ADMIN) {
   // "complete" butuh catatan KECUALI pemohon benar-benar sudah menyetujui (lihat completionNeedsNote di
   // qc.ts) — helper ini tidak mencatat keputusan pemohon (record_feedback), jadi catatan tetap disertakan
   // di sini, sama seperti PIC sungguhan yang menutup tanpa persetujuan pemohon yang tercatat.
-  for (const body of [{ action: "submit_qc" }, { action: "approve_qc" }, { action: "record_delivery", confirmSent: true, stage: "final" }, { action: "complete", note: "Disepakati tuntas (uji otomatis)" }]) {
+  for (const body of [{ action: "submit_qc" }, { action: "approve_qc" }, { action: "record_delivery", confirmSent: true, stage: "final", note: "Hasil final dikirim langsung lewat WhatsApp (uji)" }, { action: "complete", note: "Disepakati tuntas (uji otomatis)" }]) {
     const r = await workflow(id, body, cookie);
     assert.equal(r.status, 200, `${body.action}: ${await r.clone().text()}`);
   }
@@ -4062,7 +4064,7 @@ try {
     // keterangan kesepakatan di luar aplikasi, sama seperti sebelum ada pengiriman sama sekali).
     const o2 = await qcOrder("Judul Uji Selesai Setelah Kirim");
     await setStatusAs(o2.id, "in_progress", STAFFC);
-    await workflow(o2.id, { action: "record_delivery", confirmSent: true, stage: "final" }, STAFFC);
+    await workflow(o2.id, { action: "record_delivery", confirmSent: true, stage: "final", note: "Hasil final dikirim langsung lewat WhatsApp (uji)" }, STAFFC);
     assert.equal((await workflow(o2.id, { action: "complete" }, STAFFC)).status, 422, "pengiriman SAJA (belum ada keputusan pemohon) belum membebaskan keterangan");
     // Pemohon benar-benar menyetujui → keterangan baru opsional.
     assert.equal((await workflow(o2.id, { action: "record_feedback", needsRevision: false, note: "Pemohon setuju" }, STAFFC)).status, 200);
@@ -4091,6 +4093,204 @@ try {
     return directComplete(id, fileId, put.id, cookie);
   };
 
+  // ---------------------------------------------------------------- Alur Koreksi via WA
+  const waEvidence = (id, file, cookie, uploadKey = randomUUID()) => {
+    const fd = new FormData();
+    fd.set("uploadKey", uploadKey);
+    fd.set("file", new Blob([file.data], { type: file.type ?? "application/octet-stream" }), file.name);
+    return fetch(`${BASE}/api/internal/orders/${id}/wa-evidence`, { method: "POST", body: fd, headers: { Cookie: cookie, Origin: BASE, "X-DTIC-Request": "1" } });
+  };
+  const detailHtml = async (id, cookie) => (await fetch(`${BASE}/dtic/orders/${id}`, { headers: { Cookie: cookie } })).text();
+  const trackView = async (orderNumber) =>
+    (await fetch(`${BASE}/api/public/tracking`, { method: "POST", headers: { "Content-Type": "application/json", Origin: BASE, "x-forwarded-for": freshIp() }, body: JSON.stringify({ orderNumber }) })).json();
+  const startWithDraft = async (title, cookie) => {
+    const o = await qcOrder(title);
+    assert.equal((await setStatusAs(o.id, "in_progress", cookie)).status, 200);
+    const up = await uploadResult(o.id, { name: "draf-poster.png", data: PNG_BYTES, type: "image/png" }, cookie);
+    assert.equal(up.status, 201, await up.clone().text());
+    return { ...o, fileId: (await up.json()).file.id };
+  };
+
+  await test("Alur Koreksi via WA: draf + pertanyaan tersimpan, tampil di Riwayat pemohon & linimasa detail; keputusan pemohon di Riwayat tercatat sumber 'portal'", async () => {
+    const STAFFC = await qcStaff();
+    const o = await startWithDraft("Uji alur koreksi WA draf", STAFFC);
+    const r = await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft", question: "Warna logonya begini oke?", resultFileIds: [o.fileId] }, STAFFC);
+    assert.equal(r.status, 200, await r.clone().text());
+    const [ev] = await events(o.id, "delivery_recorded");
+    assert.equal(ev.detail.question, "Warna logonya begini oke?");
+    const view = await trackView(o.orderNumber);
+    assert.equal(view.deliveries.at(-1).question, "Warna logonya begini oke?", "pertanyaan tampil untuk pemohon");
+    const html = await detailHtml(o.id, STAFFC);
+    assert.match(html, /data-testid="correction-timeline"/);
+    assert.match(html, /Draf v1/);
+    assert.match(html, /Warna logonya begini oke\?/);
+    // Pertanyaan terlalu panjang ditolak dengan pesan jelas.
+    const long = await startWithDraft("Uji pertanyaan panjang", STAFFC);
+    const bad = await workflow(long.id, { action: "record_delivery", confirmSent: true, question: "x".repeat(501), resultFileIds: [long.fileId] }, STAFFC);
+    assert.equal(bad.status, 422);
+    // Pemohon memutuskan langsung di Riwayat → sumber 'portal', bukan WhatsApp.
+    const dec = await fetch(`${BASE}/api/public/tracking/decision`, { method: "POST", headers: { "Content-Type": "application/json", Origin: BASE, "x-forwarded-for": freshIp() }, body: JSON.stringify({ orderNumber: o.orderNumber, deliveryId: ev.id, decision: "revision", note: "Logo dibesarkan", requestKey: randomUUID() }) });
+    assert.equal(dec.status, 200, await dec.clone().text());
+    const [fb] = await events(o.id, "feedback_recorded");
+    assert.equal(fb.detail.source, "portal");
+    assert.equal((await trackView(o.orderNumber)).deliveries.at(-1).decisionVia, "portal");
+  });
+
+  await test("Catat balasan WA: screenshot (gambar saja, hanya PIC, tidak jadi file hasil); disetujui via WhatsApp + bukti tercatat & tampil di Riwayat/Hasil akhir", async () => {
+    const STAFFC = await qcStaff();
+    const o = await startWithDraft("Uji catat balasan WA", STAFFC);
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "final", resultFileIds: [o.fileId] }, STAFFC)).status, 200);
+
+    const pdf = await waEvidence(o.id, { name: "bukan-gambar.pdf", data: PDF, type: "application/pdf" }, STAFFC);
+    assert.equal(pdf.status, 422, "hanya gambar");
+    const fake = await waEvidence(o.id, { name: "palsu.png", data: Buffer.from("bukan png sungguhan"), type: "image/png" }, STAFFC);
+    assert.equal(fake.status, 422, "isi diperiksa");
+    const asManager = await waEvidence(o.id, { name: "wa.png", data: PNG_BYTES, type: "image/png" }, await qcManager());
+    assert.equal(asManager.status, 403, "hanya PIC/Super Admin");
+    const key = randomUUID();
+    const up = await waEvidence(o.id, { name: "balasan-wa.png", data: PNG_BYTES, type: "image/png" }, STAFFC, key);
+    assert.equal(up.status, 201, await up.clone().text());
+    const evidenceId = (await up.json()).file.id;
+    const again = await waEvidence(o.id, { name: "balasan-wa.png", data: PNG_BYTES, type: "image/png" }, STAFFC, key);
+    assert.equal(again.status, 200, "ulang dengan kunci sama tidak menggandakan");
+    assert.equal((await again.json()).file.id, evidenceId);
+    assert.equal((await db`select count(*)::int as n from order_attachments where order_id = ${o.id} and kind = 'result'`)[0].n, 1, "screenshot bukan file hasil");
+
+    // Bukti milik order LAIN ditolak.
+    const other = await startWithDraft("Uji bukti order lain", STAFFC);
+    const otherUp = await waEvidence(other.id, { name: "lain.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
+    const otherId = (await otherUp.json()).file.id;
+    const cross = await workflow(o.id, { action: "record_feedback", needsRevision: false, note: "OK kak", source: "whatsapp", evidenceFileIds: [otherId] }, STAFFC);
+    assert.equal(cross.status, 422, await cross.clone().text());
+
+    const r = await workflow(o.id, { action: "record_feedback", needsRevision: false, note: "OK kak, sudah sesuai 👍", source: "whatsapp", evidenceFileIds: [evidenceId] }, STAFFC);
+    assert.equal(r.status, 200, await r.clone().text());
+    const [fb] = await events(o.id, "feedback_recorded");
+    assert.equal(fb.detail.source, "whatsapp");
+    assert.deepEqual(fb.detail.evidenceFileIds, [evidenceId]);
+    const d = (await trackView(o.orderNumber)).deliveries.at(-1);
+    assert.equal(d.decision, "approved");
+    assert.equal(d.decisionVia, "whatsapp");
+    const html = await detailHtml(o.id, STAFFC);
+    assert.match(html, /Disetujui pemohon via WhatsApp/, "Hasil akhir menandai persetujuan via WA");
+    assert.match(html, /OK kak, sudah sesuai/);
+    assert.ok(html.includes(`/api/internal/attachments/${evidenceId}?inline=1`), "screenshot bukti tampil di linimasa");
+    const img = await fetch(`${BASE}/api/internal/attachments/${evidenceId}?inline=1`, { headers: { Cookie: STAFFC } });
+    assert.equal(img.status, 200, "bukti dapat dibuka oleh yang berhak");
+  });
+
+  await test("Pengingat via WA: muncul setelah ≥ 2 hari kerja tanpa tanggapan; mengirim pengingat tercatat di linimasa dan mereset hitungan", async () => {
+    const STAFFC = await qcStaff();
+    const o = await startWithDraft("Uji pengingat WA", STAFFC);
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft", resultFileIds: [o.fileId] }, STAFFC)).status, 200);
+    assert.doesNotMatch(await detailHtml(o.id, STAFFC), /data-testid="wa-reminder"/, "baru dikirim: belum ada pengingat");
+    await db`update order_workflow_events set created_at = created_at - interval '6 days' where order_id = ${o.id} and kind = 'delivery_recorded'`;
+    const due = await detailHtml(o.id, STAFFC);
+    assert.match(due, /data-testid="wa-reminder"/);
+    assert.match(due, /Ingatkan Pemohon via WA/);
+    const log = await internal(`/api/internal/orders/${o.id}/whatsapp-log`, "POST", { template: "review_reminder", edited: false, requestKey: randomUUID() }, {}, STAFFC);
+    assert.equal(log.status, 200, await log.clone().text());
+    const after = await detailHtml(o.id, STAFFC);
+    assert.doesNotMatch(after, /data-testid="wa-reminder"/, "pengingat baru saja dikirim: hitungan mulai lagi");
+    assert.match(after, /data-testid="correction-reminder"/, "pengingat tercatat di linimasa koreksi");
+  });
+
+  await test("Kabari Manager via WA: Super Admin mengisi nomor WA Manager (divalidasi); tombol muncul untuk PIC saat QC menunggu, tidak untuk Manager; nomor dihapus → tombol hilang", async () => {
+    const [mgrUser] = await db`select id, full_name from app_users where email = 'manager@dtic.example'`;
+    const STAFFC = await qcStaff();
+    const MGRC = await qcManager();
+    assert.equal((await internal(`/api/internal/users/${mgrUser.id}`, "PATCH", { whatsapp: "12345" })).status, 422, "nomor tidak valid ditolak");
+    assert.equal((await internal(`/api/internal/users/${mgrUser.id}`, "PATCH", { whatsapp: "0812 3456 7801" }, {}, STAFFC)).status, 403, "hanya Super Admin");
+    const ok = await internal(`/api/internal/users/${mgrUser.id}`, "PATCH", { whatsapp: "0812 3456 7801" });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal((await db`select whatsapp from app_users where id = ${mgrUser.id}`)[0].whatsapp, "6281234567801", "dinormalisasi");
+
+    const o = await startWithDraft("Uji kabari manager via WA", STAFFC);
+    assert.equal((await workflow(o.id, { action: "submit_qc", method: "in_app", resultFileIds: [o.fileId], note: "Mohon dicek warnanya" }, STAFFC)).status, 200);
+    const pic = await detailHtml(o.id, STAFFC);
+    assert.match(pic, /data-testid="notify-manager"/);
+    assert.ok(pic.includes(`Kabari ${mgrUser.full_name} via WA`), "tombol menyebut nama Manager");
+    assert.doesNotMatch(await detailHtml(o.id, MGRC), /data-testid="notify-manager"/, "Manager tidak mengabari dirinya sendiri");
+
+    assert.equal((await internal(`/api/internal/users/${mgrUser.id}`, "PATCH", { whatsapp: "" })).status, 200);
+    assert.equal((await db`select whatsapp from app_users where id = ${mgrUser.id}`)[0].whatsapp, null, "kosong = hapus");
+    assert.doesNotMatch(await detailHtml(o.id, STAFFC), /data-testid="notify-manager"/, "tanpa nomor, tombol tidak tampil");
+  });
+
+  await test("Pencegahan: (A) file yang isinya hilang dari penyimpanan menolak pengiriman SEBELUM dicatat; (C) hasil final tanpa file wajib alasan", async () => {
+    const STAFFC = await qcStaff();
+    // A — file tercatat di database, tetapi isinya hilang dari penyimpanan (kasus DTIC-2026-00036).
+    const o = await startWithDraft("Uji file hilang dari penyimpanan", STAFFC);
+    const [{ storage_path }] = await db`select storage_path from order_attachments where id = ${o.fileId}`;
+    await rm(path.join(uploadDir, storage_path), { force: true });
+    const r = await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft", resultFileIds: [o.fileId] }, STAFFC);
+    assert.equal(r.status, 422, await r.clone().text());
+    assert.match((await r.json()).error, /tidak bisa dibuka dari penyimpanan[\s\S]*draf-poster\.png/, "pesan menyebut file yang bermasalah");
+    assert.equal((await events(o.id, "delivery_recorded")).length, 0, "tidak ada pengiriman tercatat");
+    const qc = await workflow(o.id, { action: "submit_qc", method: "in_app", resultFileIds: [o.fileId] }, STAFFC);
+    assert.equal(qc.status, 422, "pengajuan QC juga diperiksa");
+
+    // C — hasil final tanpa file/link: alasan wajib (≥ 10 karakter).
+    const f = await qcOrder("Uji final tanpa file");
+    await setStatusAs(f.id, "in_progress", STAFFC);
+    const noReason = await workflow(f.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "final" }, STAFFC);
+    assert.equal(noReason.status, 422);
+    assert.match((await noReason.json()).error, /Hasil final harus melampirkan file atau link/);
+    const withReason = await workflow(f.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "final", note: "File besar dikirim langsung di WhatsApp" }, STAFFC);
+    assert.equal(withReason.status, 200, await withReason.clone().text());
+    const draftNoFile = await qcOrder("Uji draf tanpa file");
+    await setStatusAs(draftNoFile.id, "in_progress", STAFFC);
+    assert.equal((await workflow(draftNoFile.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft" }, STAFFC)).status, 200, "draf tanpa file tetap boleh");
+  });
+
+  await test("Pencegahan: (E) pemohon lapor 'file tidak bisa dibuka' → peringatan di halaman PIC; (D) 'Perlu perhatian' di dashboard Manager (bukan Staff), hilang setelah dikirim ulang", async () => {
+    const STAFFC = await qcStaff();
+    const MGRC = await qcManager();
+    const o = await qcOrder("Uji laporan file tidak bisa dibuka");
+    await setStatusAs(o.id, "in_progress", STAFFC);
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft" }, STAFFC)).status, 200);
+
+    let dash = await (await fetch(`${BASE}/dtic/dashboard`, { headers: { Cookie: MGRC } })).text();
+    assert.match(dash, /data-testid="attention-card"/);
+    assert.ok(dash.includes(o.orderNumber) && /data-testid="attention-no_files"/.test(dash), "kiriman tanpa file tampil di Perlu perhatian");
+
+    // E — pemohon menekan tombol di Riwayat (pesan chat berawalan penanda tetap).
+    const fd = new FormData();
+    fd.set("order", o.orderNumber);
+    fd.set("body", "⚠️ File hasil tidak bisa saya buka/temukan (Draf v1). Mohon dicek dan dikirim ulang ya. Terima kasih.");
+    fd.set("requestKey", randomUUID());
+    const rep = await fetch(`${BASE}/api/public/tracking/chat`, { method: "POST", body: fd, headers: { Origin: BASE, "x-forwarded-for": freshIp() } });
+    assert.equal(rep.status, 200, await rep.clone().text());
+    assert.match(await detailHtml(o.id, STAFFC), /data-testid="file-problem-report"/, "PIC melihat peringatan laporan pemohon");
+    dash = await (await fetch(`${BASE}/dtic/dashboard`, { headers: { Cookie: MGRC } })).text();
+    assert.match(dash, /data-testid="attention-requester_report"/, "laporan pemohon tampil paling atas di Perlu perhatian");
+    assert.doesNotMatch(await (await fetch(`${BASE}/dtic/dashboard`, { headers: { Cookie: STAFFC } })).text(), /data-testid="attention-card"/, "Staff tidak melihat kotak pengawasan");
+
+    // PIC mengirim ulang DENGAN file → laporan & "tanpa file" selesai.
+    const up = await uploadResult(o.id, { name: "kirim-ulang.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
+    const fileId = (await up.json()).file.id;
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp", stage: "draft", resultFileIds: [fileId] }, STAFFC)).status, 200);
+    assert.doesNotMatch(await detailHtml(o.id, STAFFC), /data-testid="file-problem-report"/, "laporan selesai setelah kiriman baru");
+    dash = await (await fetch(`${BASE}/dtic/dashboard`, { headers: { Cookie: MGRC } })).text();
+    const start = dash.indexOf('data-testid="attention-card"');
+    const box = dash.slice(start, dash.indexOf("</section>", start));
+    assert.ok(start >= 0 && !box.includes(o.orderNumber), "order tidak lagi tampil di Perlu perhatian");
+
+    // Kiriman BERISI file, pemohon tetap tidak bisa membukanya → PIC boleh kirim ulang DENGAN file walau masih
+    // menunggu keputusan (tanpa laporan, kirim ulang saat menunggu keputusan tetap ditolak).
+    const up2 = await uploadResult(o.id, { name: "kirim-ulang-2.png", data: PNG_BYTES, type: "image/png" }, STAFFC);
+    const file2 = (await up2.json()).file.id;
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, stage: "draft", resultFileIds: [file2] }, STAFFC)).status, 409, "tanpa laporan: tidak boleh kirim ganda");
+    const fd2 = new FormData();
+    fd2.set("order", o.orderNumber);
+    fd2.set("body", "⚠️ File hasil tidak bisa saya buka/temukan (Draf v2). Mohon dicek dan dikirim ulang ya. Terima kasih.");
+    fd2.set("requestKey", randomUUID());
+    assert.equal((await fetch(`${BASE}/api/public/tracking/chat`, { method: "POST", body: fd2, headers: { Origin: BASE, "x-forwarded-for": freshIp() } })).status, 200);
+    assert.match(await detailHtml(o.id, STAFFC), /Kirim Ulang File ke Pemohon/, "tombol kirim ulang tampil untuk PIC");
+    assert.equal((await workflow(o.id, { action: "record_delivery", confirmSent: true, stage: "draft" }, STAFFC)).status, 409, "kirim ulang tanpa file tetap ditolak");
+    const resend = await workflow(o.id, { action: "record_delivery", confirmSent: true, stage: "draft", resultFileIds: [file2] }, STAFFC);
+    assert.equal(resend.status, 200, await resend.clone().text());
+  });
 
   await test("File hasil: unggah gambar, PDF, PSD; validasi tipe/isi/ukuran di server; retry tanpa file ganda; hak akses", async () => {
     const { id, orderNumber } = await qcOrder("Judul Uji Upload Hasil");
@@ -4366,6 +4566,45 @@ try {
     assert.equal((await fetch(`${BASE}/api/public/tracking/files/${fileId}?order=${orderNumber}`)).status, 200);
   });
 
+  await test("Riwayat publik: pengiriman TANPA file (hasil dikirim lewat WA) tetap tampil & bisa ditanggapi; tautan hasil tampil; pengajuan lama tanpa tanggapan = digantikan, keputusan atasnya ditolak", async () => {
+    // Bug nyata (DTIC-2026-00026/00029/00036): pengiriman tanpa file disembunyikan → pemohon melihat "menunggu
+    // tanggapan" tetapi tidak ada apa pun untuk dilihat maupun tombol Setujui/Minta Revisi.
+    const { id, orderNumber } = await qcOrder("Judul Uji Riwayat Pengiriman Tanpa File");
+    const STAFFC = await qcStaff();
+    await setStatusAs(id, "in_progress", STAFFC);
+    let r = await workflow(id, { action: "record_delivery", confirmSent: true, channel: "whatsapp" }, STAFFC);
+    assert.equal(r.status, 200, await r.clone().text());
+    let v = await (await search(orderNumber)).json();
+    assert.equal(v.deliveries.length, 1, "pengiriman tanpa file TIDAK disembunyikan");
+    assert.deepEqual(v.deliveries[0].files, []);
+    assert.equal(v.deliveries[0].channel, "whatsapp");
+    assert.equal(v.deliveries[0].decision, "awaiting", "pemohon tetap bisa menanggapi");
+
+    // PIC melengkapi dengan tautan hasil → pengajuan baru; yang lama (tanpa tanggapan) ditandai digantikan.
+    r = await workflow(id, { action: "record_delivery", confirmSent: true, link: "https://contoh.example/hasil-final" }, STAFFC);
+    assert.equal(r.status, 200, await r.clone().text());
+    v = await (await search(orderNumber)).json();
+    assert.equal(v.deliveries.length, 2);
+    assert.equal(v.deliveries[0].decision, "superseded", "pengajuan lama tidak lagi meminta keputusan");
+    assert.equal(v.deliveries[1].decision, "awaiting");
+    assert.equal(v.deliveries[1].externalLink, "https://contoh.example/hasil-final", "tautan hasil tampil untuk pemohon");
+
+    const old = await publicDecide(orderNumber, v.deliveries[0].id, "approved");
+    assert.equal(old.status, 409, "keputusan atas pengajuan lama ditolak");
+    const ok = await publicDecide(orderNumber, v.deliveries[1].id, "approved");
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.equal((await ok.json()).deliveries[1].decision, "approved");
+
+    // Pekerjaan ditutup sebelum pemohon menanggapi → pengajuan tidak lagi meminta keputusan.
+    const c = await qcOrder("Judul Uji Riwayat Ditutup Tanpa Tanggapan");
+    await setStatusAs(c.id, "in_progress", STAFFC);
+    assert.equal((await workflow(c.id, { action: "record_delivery", confirmSent: true, channel: "whatsapp" }, STAFFC)).status, 200);
+    const done = await workflow(c.id, { action: "complete", note: "Hasil sudah dikirim dan disepakati lewat WhatsApp (uji otomatis)" }, STAFFC);
+    assert.equal(done.status, 200, await done.clone().text());
+    const vc = await (await search(c.orderNumber)).json();
+    assert.equal(vc.deliveries[0].decision, "closed", "order selesai: tanpa tombol Setujui/Minta Revisi");
+  });
+
   await test("Riwayat publik: Pemohon menyetujui hasil lewat CTA 'Setujui Hasil' → tercatat, badge berubah, PIC bisa Selesaikan tanpa catatan tambahan", async () => {
     const { id, orderNumber } = await qcOrder("Judul Uji Keputusan Publik Setuju");
     const STAFFC = await qcStaff();
@@ -4629,7 +4868,7 @@ try {
     // DAN tanpa node revisi sama sekali (belum pernah direvisi).
     const o2 = await qcOrder("Judul Uji Stepper Jalur A");
     await setStatusAs(o2.id, "in_progress", STAFFC);
-    await workflow(o2.id, { action: "record_delivery", confirmSent: true, stage: "final" }, STAFFC);
+    await workflow(o2.id, { action: "record_delivery", confirmSent: true, stage: "final", note: "Hasil final dikirim langsung lewat WhatsApp (uji)" }, STAFFC);
     await shoot(STAFFC, o2.id, "9-jalur-a-pending-review");
     await browser.close();
   });
@@ -5033,7 +5272,7 @@ try {
       p.on("pageerror", (e) => errors.push(e.message));
       p.on("response", (r) => { if (r.status() >= 500) errors.push(`HTTP ${r.status()} ${r.request().method()} ${r.url().replace(BASE, "")}`); });
       await p.goto(`${BASE}/dtic/orders/${id}`);
-      await p.getByTestId("next-step").getByRole("button", { name: "Ajukan QC" }).click();
+      await p.getByTestId("next-step").getByRole("button", { name: "Upload & Serahkan Hasil" }).click();
       const dlg = p.getByRole("dialog", { name: "Pilih Tujuan Penyerahan Hasil" });
       await dlg.getByText("Langsung ke Pemohon", { exact: true }).click();
       await dlg.getByText("Unggah file baru", { exact: true }).click();
@@ -5436,8 +5675,15 @@ try {
     const { id } = await qcOrder("Judul Uji Data Lama QC");
     await db`update orders set status = 'pending_confirmation', qc_status = 'none' where id = ${id}`;
     const sqlText = await readFile(path.join("supabase/migrations", "20261017000000_qc_workflow.sql"), "utf8");
+    // Migrasi lama ini memasang ulang constraint order_attachments.kind TANPA 'wa_evidence' (ditambahkan
+    // belakangan oleh 20261128000000_wa_correction_flow.sql). Di produksi migrasi tidak pernah dijalankan ulang
+    // di luar urutan; di sini screenshot bukti yang dibuat tes sebelumnya disisihkan sementara, lalu migrasi
+    // baru diterapkan lagi dan barisnya dikembalikan — supaya suite tidak bergantung pada urutan tes.
+    const evidenceRows = (await db`update order_attachments set kind = 'reference' where kind = 'wa_evidence' returning id`).map((r) => r.id);
     await lockedPg.exec(sqlText);
     await lockedPg.exec(sqlText);
+    await lockedPg.exec(await readFile(path.join("supabase/migrations", "20261128000000_wa_correction_flow.sql"), "utf8"));
+    if (evidenceRows.length) await db`update order_attachments set kind = 'wa_evidence' where id = any(${evidenceRows}::uuid[])`;
     assert.deepEqual(await qcRow(id), { status: "pending_confirmation", qc_status: "pending" });
     assert.equal((await workflow(id, { action: "approve_qc" }, MGR)).status, 200, "Manager dapat memutuskan data lama");
   });
@@ -5472,6 +5718,7 @@ try {
       const dir = process.env.E2E_SHOT_DIR ?? path.join(os.tmpdir(), "dtic-form-shots");
       await mkdir(dir, { recursive: true });
       const consoleErrors = [];
+      let simulatedFailures = 0;
       const open = async (cookie, size = { width: 1366, height: 900 }) => {
         const c = await browser.newContext({ viewport: size });
         const [name, value] = cookie.split("=");
@@ -5487,7 +5734,7 @@ try {
       const pic = await open(STAFFC);
       assert.match(await pic.p.getByTestId("next-step-text").innerText(), /Pelajari brief dan bahan referensi/);
       await pic.p.getByTestId("next-step").getByRole("button", { name: "Mulai kerjakan" }).click();
-      await pic.p.getByTestId("next-step").getByRole("button", { name: "Ajukan QC" }).waitFor();
+      await pic.p.getByTestId("next-step").getByRole("button", { name: "Upload & Serahkan Hasil" }).waitFor();
       // Belum ada review: menutup langsung diturunkan jadi "Selesaikan tanpa review" dan diberi peringatan.
       assert.equal(await pic.p.getByTestId("next-step").getByRole("button", { name: "Selesaikan Pekerjaan", exact: true }).count(), 0, "tombol utama Selesaikan tidak tampil sebelum ada review");
       await pic.p.getByTestId("next-step").getByRole("button", { name: "Selesaikan tanpa review" }).click();
@@ -5509,7 +5756,7 @@ try {
       await pic.p.waitForTimeout(400);
       await pic.p.screenshot({ path: path.join(dir, "8-detail-pic-desktop.png"), fullPage: true });
       // Ajukan QC → Ke Manager
-      await pic.p.getByRole("button", { name: "Ajukan QC" }).click();
+      await pic.p.getByRole("button", { name: "Upload & Serahkan Hasil" }).click();
       const dlg = pic.p.getByRole("dialog", { name: "Pilih Tujuan Penyerahan Hasil" });
       await dlg.waitFor();
       // Modal lebar di desktop (±1000px), isi bergulir di dalam modal.
@@ -5540,12 +5787,23 @@ try {
       assert.match(await finalBox.innerText(), /Menunggu pemeriksaan Manager/);
       assert.match(await pic.p.getByTestId("results").innerText(), /hasil-browser\.png[\s\S]*Diajukan untuk QC/, "Hasil pekerjaan menampilkan file & statusnya");
       assert.equal(await pic.p.getByRole("button", { name: "Tarik Pengajuan QC" }).count(), 1);
-      assert.equal(await pic.p.getByRole("button", { name: "Ajukan QC" }).count(), 0, "Ajukan QC tidak tampil lagi setelah berhasil diajukan");
+      // Kabari Manager via WA: tombol membuka WhatsApp Manager dengan tautan langsung ke pekerjaan ini.
+      await db`update app_users set whatsapp = '6281234567801' where email = 'manager@dtic.example'`;
+      await pic.p.reload();
+      await pic.p.getByTestId("notify-manager").waitFor();
+      await pic.p.evaluate(() => { window.__waOpened = []; window.open = (u) => { window.__waOpened.push(String(u)); return null; }; });
+      await pic.p.getByTestId("notify-manager").getByRole("button", { name: /^Kabari .+ via WA$/ }).first().click();
+      const mgrWa = await pic.p.evaluate(() => window.__waOpened);
+      assert.equal(mgrWa.length, 1);
+      assert.match(mgrWa[0], /^https:\/\/wa\.me\/6281234567801\?text=/, "WA Manager dibuka");
+      assert.ok(decodeURIComponent(mgrWa[0]).includes(`/dtic/orders/${id}`), "pesan memuat tautan ke detail pekerjaan");
+      await db`update app_users set whatsapp = null where email = 'manager@dtic.example'`;
+      assert.equal(await pic.p.getByRole("button", { name: "Upload & Serahkan Hasil" }).count(), 0, "tombol serahkan hasil tidak tampil lagi setelah berhasil diajukan ke Manager");
       assert.equal(await pic.p.getByRole("button", { name: "Catat Masukan Pemohon" }).count(), 0, "aksi penyerahan ke pemohon tidak tampil saat menunggu Manager");
       assert.equal(await pic.p.getByRole("button", { name: "Selesaikan Pekerjaan" }).count(), 0, "tidak bisa menyelesaikan saat menunggu Manager");
       await pic.p.reload();
       await pic.p.getByTestId("next-step").waitFor();
-      assert.equal(await pic.p.getByRole("button", { name: "Ajukan QC" }).count(), 0, "tetap tidak tampil setelah reload (bukan sekadar state klien)");
+      assert.equal(await pic.p.getByRole("button", { name: "Upload & Serahkan Hasil" }).count(), 0, "tetap tidak tampil setelah reload (bukan sekadar state klien)");
       await pic.c.close();
       // Manager meminta revisi
       const mgr = await open(MGR);
@@ -5559,14 +5817,20 @@ try {
       const pic2 = await open(STAFFC);
       assert.match(await pic2.p.getByTestId("qc-revision-note").innerText(), /Perbesar logo/);
       await pic2.p.getByRole("button", { name: "Perbaiki hasil" }).click();
-      await pic2.p.getByRole("button", { name: "Ajukan QC" }).waitFor();
-      await pic2.p.getByRole("button", { name: "Ajukan QC" }).click();
+      await pic2.p.getByRole("button", { name: "Upload & Serahkan Hasil" }).waitFor();
+      await pic2.p.getByRole("button", { name: "Upload & Serahkan Hasil" }).click();
       const dlg2 = pic2.p.getByRole("dialog", { name: "Pilih Tujuan Penyerahan Hasil" });
       await dlg2.getByText("Langsung ke Pemohon", { exact: true }).click();
       // Alur baru: pratinjau pesan WhatsApp, tanpa tahap/waktu/centang konfirmasi manual.
       const preview = dlg2.getByTestId("wa-preview");
       await preview.waitFor();
-      assert.match(await preview.getByLabel("Isi pesan WhatsApp").inputValue(), /sudah siap/, "pratinjau pesan terisi otomatis");
+      assert.match(await preview.getByLabel("Isi pesan WhatsApp").inputValue(), /\*Draf v1\*[\s\S]*mohon dicek dan dikoreksi/, "pratinjau pesan terisi otomatis (default: draf minta koreksi, versi 1)");
+      // Alur Koreksi via WA: pertanyaan ikut ke pesan; jenis kiriman mengubah label versi.
+      await dlg2.getByLabel("Pertanyaan untuk pemohon").fill("Ukuran logonya sudah pas?");
+      assert.match(await preview.getByLabel("Isi pesan WhatsApp").inputValue(), /❓ Ukuran logonya sudah pas\?/, "pertanyaan masuk ke pesan WA");
+      await dlg2.getByTestId("delivery-purpose").getByText("Hasil final", { exact: true }).click();
+      assert.match(await preview.getByLabel("Isi pesan WhatsApp").inputValue(), /\*Hasil final \(v1\)\*/, "jenis kiriman final");
+      await dlg2.getByTestId("delivery-purpose").getByText("Minta koreksi (draf)", { exact: true }).click();
       assert.match(await preview.getByLabel("Isi pesan WhatsApp").inputValue(), /\/riwayat\?order=DTIC-/, "pesan memuat tautan Riwayat pemohon");
       assert.equal(await dlg2.getByLabel("Tahap hasil").count(), 0, "tahap hasil ditentukan sistem");
       assert.equal(await dlg2.getByLabel("Waktu penyerahan (WIB)").count(), 0, "waktu dicatat sistem");
@@ -5592,16 +5856,58 @@ try {
       assert.equal(await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).isDisabled(), true, "kirim kosong terkunci");
       assert.match(await dlg2.getByTestId("handover-missing").innerText(), /tanpa file hasil/, "footer menjelaskan");
       await dlg2.getByTestId("send-without-files").getByRole("checkbox").check();
+      // (B) pratinjau "yang akan dilihat pemohon" jujur: tanpa file → peringatan lampirkan di WA.
+      assert.match(await dlg2.getByTestId("requester-preview").innerText(), /Draf v1[\s\S]*Tidak ada file/, "pratinjau pemohon menampilkan versi & keadaan tanpa file");
       assert.equal(await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).isDisabled(), false, "setelah konfirmasi eksplisit boleh kirim");
-      await pic2.p.evaluate(() => { window.__waOpened = []; window.open = (u) => { window.__waOpened.push(String(u)); return null; }; });
+      // Tab tiruan: dialog membuka tab kosong DI DALAM klik, mencatat pengiriman, BARU mengarahkan tab ke WhatsApp.
+      await pic2.p.evaluate(() => {
+        window.__waOpened = [];
+        window.__waClosed = 0;
+        window.open = (u) => {
+          window.__waOpened.push(String(u));
+          return { opener: window, close() { window.__waClosed += 1; }, location: { set href(v) { window.__waOpened.push(String(v)); } } };
+        };
+      });
+      // Pencatatan GAGAL → WhatsApp TIDAK dibuka (pemohon tidak menerima tautan Riwayat yang kosong).
+      simulatedFailures += 1;
+      await pic2.p.route("**/workflow", (route) => (route.request().method() === "POST" ? route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Simulasi gangguan server" }) }) : route.continue()));
       await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).click();
-      const waOpened = await pic2.p.evaluate(() => window.__waOpened);
+      await dlg2.getByText(/WhatsApp tidak dibuka supaya pemohon tidak menerima tautan/).waitFor();
+      assert.equal(await pic2.p.evaluate(() => window.__waOpened.filter((u) => u.startsWith("https://wa.me/")).length), 0, "gagal dicatat: WA tidak diarahkan");
+      assert.equal(await pic2.p.evaluate(() => window.__waClosed), 1, "tab kosong ditutup kembali");
+      assert.equal((await events(id, "delivery_recorded")).length, 0, "tidak ada pengiriman tercatat");
+      await pic2.p.unroute("**/workflow");
+      // Berhasil dicatat → baru WhatsApp dibuka, dengan pesan yang sama persis dengan yang dicatat.
+      await dlg2.getByRole("button", { name: "Kirim lewat WhatsApp" }).click();
+      await pic2.p.waitForFunction(() => window.__waOpened.some((u) => u.startsWith("https://wa.me/")));
+      const waOpened = (await pic2.p.evaluate(() => window.__waOpened)).filter((u) => u.startsWith("https://wa.me/"));
       assert.equal(waOpened.length, 1);
       assert.match(waOpened[0], /^https:\/\/wa\.me\/628\d+\?text=/, "WhatsApp dibuka dengan pesan terisi");
+      assert.equal((await events(id, "delivery_recorded")).length, 1, "pengiriman SUDAH tercatat saat WA dibuka");
+      // (B) setelah terkirim: tautan untuk melihat sendiri halaman pemohon.
+      const viewLink = pic2.p.getByTestId("open-requester-view");
+      await viewLink.waitFor();
+      assert.match(await viewLink.getAttribute("href"), /\/riwayat\?order=DTIC-[^&]+&tab=files$/, "tautan ke Riwayat pemohon (tab File & Hasil)");
       await pic2.p.getByTestId("delivery-status").filter({ hasText: "Sudah Dikirim ke Pemohon" }).waitFor();
       const qcText = await pic2.p.getByTestId("qc-status").innerText();
       assert.match(qcText, /Perlu Revisi/, "status QC tetap keputusan Manager terakhir");
       assert.doesNotMatch(qcText, /Disetujui/, "pengiriman langsung tidak menjadi persetujuan");
+      // Alur Koreksi via WA — dialog "Catat balasan pemohon": sumber WhatsApp terpilih, screenshot terunggah
+      // (pratinjau + status), keputusan wajib. Dibatalkan supaya alur penyelesaian di bawah tetap seperti semula.
+      await pic2.p.getByRole("button", { name: "Catat Masukan Pemohon" }).click();
+      const reply = pic2.p.getByRole("dialog", { name: "Catat balasan pemohon" });
+      await reply.waitFor();
+      assert.equal(await reply.getByTestId("reply-source").getByRole("radio", { name: /WhatsApp/ }).isChecked(), true, "default: balasan dari WhatsApp");
+      await reply.getByLabel("Balasan WhatsApp pemohon").fill("OK kak, sudah sesuai");
+      assert.equal(await reply.getByRole("button", { name: "Simpan Balasan" }).isDisabled(), true, "keputusan wajib dipilih");
+      await reply.getByText(/Disetujui \(mis\. pemohon membalas/).click();
+      await reply.getByLabel("Pilih screenshot balasan WhatsApp").setInputFiles({ name: "balasan.png", mimeType: "image/png", buffer: PNG_BYTES });
+      await reply.getByRole("img", { name: /Screenshot balasan\.png/ }).waitFor();
+      await pic2.p.waitForFunction(() => !document.querySelector('[data-testid="wa-evidence"] [aria-label="Mengunggah"]'));
+      assert.equal(await reply.getByRole("button", { name: "Simpan Balasan" }).isDisabled(), false, "siap disimpan setelah screenshot terunggah");
+      await pic2.p.screenshot({ path: path.join(dir, "10d-catat-balasan-wa.png") });
+      await reply.getByRole("button", { name: "Batal" }).click();
+      await reply.waitFor({ state: "hidden" });
       // Selesaikan — pemohon belum tercatat menyetujui (belum ada Catat Masukan Pemohon), jadi keterangan
       // kesepakatan di luar aplikasi tetap wajib diisi (lihat completionNeedsNote di qc.ts).
       await pic2.p.getByTestId("next-step").getByRole("button", { name: "Selesaikan Pekerjaan" }).click();
@@ -5634,7 +5940,10 @@ try {
       await pic2.p.screenshot({ path: path.join(dir, "13-detail-selesai-mobile.png"), fullPage: true });
       assert.equal(overflow, 0, "tanpa overflow horizontal di mobile");
       await pic2.c.close();
-      assert.deepEqual(consoleErrors, [], `tanpa error konsol/hydration: ${consoleErrors.join(" | ")}`);
+      // Satu-satunya 500 yang disengaja: simulasi pencatatan gagal (WA tidak boleh terbuka) — bukan error aplikasi.
+      const unexpected = consoleErrors.filter((e) => !(simulatedFailures > 0 && /status of 500/.test(e)));
+      assert.ok(consoleErrors.length - unexpected.length <= simulatedFailures, "hanya error dari simulasi yang disengaja");
+      assert.deepEqual(unexpected, [], `tanpa error konsol/hydration: ${unexpected.join(" | ")}`);
     } finally {
       await browser.close();
     }
@@ -7052,6 +7361,67 @@ try {
     await verifyFbtg("https://t.me/c/1234567900/1");
     await internal(FBTG, "PUT", { isActive: true });
   });
+
+  console.log("\nData uji (pengajuan uji + PIC uji) — notifikasi ke grup Tim IT, tidak tampil di layar TV");
+  {
+    const pollUntil = async (fn, what, ms = 15000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`timeout menunggu ${what}`);
+    };
+    const posterTeam = TEAM_OF[TYPES["Poster"]];
+    const [dept] = await db`select id from dtic_departments order by name limit 1`;
+    const [testPic] = await db`insert into dtic_members (full_name, department_id, position, is_test) values ('PIC Uji E2E Satu', ${dept.id}, 'Staff', true) returning id`;
+    await db`insert into dtic_team_members (team_id, member_id) values (${posterTeam}, ${testPic.id})`;
+    const realPic = TEAM_MEMBERS[posterTeam][0];
+
+    await test("data uji: pengajuan ASLI tidak bisa memilih PIC uji (422), dan PIC uji tidak muncul di pilihan publik", async () => {
+      const r = await submit(orderForm(brand1, { designTypeId: TYPES["Poster"], picIds: [testPic.id], title: "Uji Asli Pilih PIC Uji" }).fd);
+      assert.equal(r.status, 422, await r.text());
+      const r2 = await submit(orderForm(brand1, { designTypeId: TYPES["Poster"], picIds: [testPic.id], testKey: "kunci-salah-kunci-salah-kunci-salah", title: "Uji Kunci Salah" }).fd);
+      assert.equal(r2.status, 422, "kunci salah = pengajuan asli");
+    });
+
+    let testOrderId;
+    await test("data uji: pengajuan uji + PIC uji → tersimpan is_test, notifikasi '🧪 DATA UJI' ke grup Tim IT, TIDAK ke grup order", async () => {
+      const r = await submit(orderForm(brand1, { designTypeId: TYPES["Poster"], picIds: [testPic.id], testKey: E2E_TEST_KEY, requesterName: "Pemohon Uji Satu", title: "Pengajuan Uji E2E" }).fd);
+      const body = await r.json();
+      assert.equal(r.status, 201, JSON.stringify(body));
+      const [row] = await db`select id, is_test from orders where order_number = ${body.orderNumber}`;
+      assert.equal(row.is_test, true);
+      testOrderId = row.id;
+      await pollUntil(async () => {
+        await internal("/api/internal/telegram/worker/tick", "POST");
+        return tg.calls.some((c) => c.body.text?.includes(body.orderNumber));
+      }, "pesan pengajuan uji");
+      const calls = tg.calls.filter((c) => c.body.text?.includes(body.orderNumber));
+      assert.ok(calls.every((c) => c.body.chat_id === "-1001234567900"), `semua pesan ke grup Tim IT (dapat: ${calls.map((c) => c.body.chat_id).join(",")})`);
+      assert.match(calls[0].body.text, /DATA UJI/);
+    });
+
+    await test("data uji: PIC uji tidak bisa ditambahkan ke order ASLI, PIC asli tidak bisa ditambahkan ke order uji (422)", async () => {
+      const real = await submit(orderForm(brand1, { designTypeId: TYPES["Poster"], picIds: [realPic], title: "Uji Order Asli Campur" }).fd);
+      const { orderNumber } = await real.json();
+      const [realRow] = await db`select id from orders where order_number = ${orderNumber}`;
+      const a = await internal(`/api/internal/orders/${realRow.id}/assignees`, "PUT", { memberIds: [realPic, testPic.id], reason: "Uji campur data uji" });
+      assert.equal(a.status, 422, await a.text());
+      const b = await internal(`/api/internal/orders/${testOrderId}/assignees`, "PUT", { memberIds: [testPic.id, realPic], reason: "Uji campur data uji" });
+      assert.equal(b.status, 422, await b.text());
+    });
+
+    await test("data uji: order uji tidak tampil di layar TV (display publik)", async () => {
+      const [o] = await db`select order_number from orders where id = ${testOrderId}`;
+      const r = await fetch(`${BASE}/api/public/display/orders`);
+      assert.equal(r.status, 200);
+      assert.doesNotMatch(await r.text(), new RegExp(o.order_number));
+    });
+
+    // Bersihkan PIC uji dari tim agar tidak mempengaruhi hitungan anggota tim di tes berikutnya.
+    await db`delete from dtic_team_members where member_id = ${testPic.id}`;
+  }
 
   console.log("\nPanduan Penggunaan — Manager");
   await test("Panduan: akses /dtic/panduan dibatasi di SERVER (bukan hanya menu disembunyikan) — Super Admin dialihkan (belum punya panduan sendiri); Manager & Staff masing-masing berhasil melihat panduannya sendiri", async () => {

@@ -31,7 +31,7 @@ async function EditOrderContent({ params }: { params: PageProps<"/dtic/orders/[i
   if (!UUID_RE.test(id)) notFound();
   const [order, brands, orderTypes, priorities] = await Promise.all([getOrderDetail(id), listBrands(), listOrderTypes(), listPriorities()]);
   if (!order) notFound();
-  const members = await listTeamMemberOptions(order.teamId);
+  const members = await listTeamMemberOptions(order.teamId, { includeTest: order.isTest });
 
   return (
     <>
