@@ -5,7 +5,7 @@ import { UPLOAD_LIMITS } from "@/lib/config/app";
 import { ALLOWED_FILE_TYPES, checkFileBasics, contentMatchesExtension, formatFileSize, getExtension, sanitizeFileName } from "@/lib/files";
 import { AppError, pgConstraint, pgErrorCode } from "@/lib/server/errors";
 import { findOrderBySubmissionKey, insertOrder, type NewAttachment } from "@/lib/server/repositories/orders";
-import { buildStoragePath, storage, StorageNotConfiguredError, type FileStorage } from "@/lib/server/storage";
+import { buildStagingPath, buildStoragePath, storage, StorageNotConfiguredError, type FileStorage } from "@/lib/server/storage";
 import { str, toFieldErrors } from "@/lib/validation/common";
 import { orderSubmissionSchema } from "@/lib/validation/order";
 
@@ -57,6 +57,61 @@ async function prepareFiles(entries: FormDataEntryValue[]): Promise<PreparedFile
   return out;
 }
 
+type StagedFile = { fileName: string; ext: string; mimeType: string; stagingPath: string; size: number };
+
+const STAGED_RE = /^staging\/([0-9a-f-]{36})\/([0-9a-f-]{36})\.([a-z0-9]+)$/;
+
+/**
+ * Lampiran yang sudah diunggah langsung oleh browser (lihat /api/public/orders/uploads). Field `uploads` berisi JSON
+ * [{ path, name }]. Path WAJIB berada di staging/<submissionKey>/ milik pengajuan ini dan berekstensi sama dengan
+ * namanya; ukuran & magic bytes dibaca dari penyimpanan — data dari klien tidak dipercaya.
+ */
+async function prepareStaged(raw: FormDataEntryValue | null, submissionKey: string, store: FileStorage): Promise<StagedFile[]> {
+  let list: unknown;
+  try {
+    list = JSON.parse(typeof raw === "string" ? raw : "");
+  } catch {
+    throw new AppError("Data dokumen tidak valid.", 422);
+  }
+  if (!Array.isArray(list)) throw new AppError("Data dokumen tidak valid.", 422);
+  if (list.length > UPLOAD_LIMITS.maxFiles)
+    throw new AppError(`Maksimal ${UPLOAD_LIMITS.maxFiles} dokumen.`, 422, { attachments: `Maksimal ${UPLOAD_LIMITS.maxFiles} dokumen.` });
+  const direct = store.direct;
+  if (!direct) throw new AppError("Unggah langsung tidak tersedia. Muat ulang halaman lalu coba lagi.", 422);
+
+  const seen = new Set<string>();
+  const out: StagedFile[] = [];
+  for (const item of list) {
+    const path = typeof item?.path === "string" ? item.path : "";
+    const fileName = sanitizeFileName(typeof item?.name === "string" ? item.name : "");
+    const m = STAGED_RE.exec(path);
+    const ext = getExtension(fileName);
+    if (!m || m[1] !== submissionKey.toLowerCase() || m[3] !== ext || !ALLOWED_FILE_TYPES[ext] || seen.has(path) || path !== buildStagingPath(m[1], m[2], m[3]))
+      throw new AppError("Data dokumen tidak valid.", 422);
+    seen.add(path);
+    const info = await direct.inspect(path, 16);
+    if (!info) {
+      const msg = `Dokumen "${fileName}" belum terunggah. Silakan kirim ulang.`;
+      throw new AppError(msg, 422, { attachments: msg });
+    }
+    const basic = checkFileBasics({ name: fileName, size: info.size });
+    if (basic || info.size === 0) {
+      const msg = basic ?? `Dokumen "${fileName}" kosong.`;
+      throw new AppError(msg, 422, { attachments: msg });
+    }
+    if (!contentMatchesExtension(ext, info.head)) {
+      const msg = `Isi file "${fileName}" tidak sesuai dengan formatnya.`;
+      throw new AppError(msg, 422, { attachments: msg });
+    }
+    out.push({ fileName, ext, mimeType: ALLOWED_FILE_TYPES[ext], stagingPath: path, size: info.size });
+  }
+  if (out.reduce((s, f) => s + f.size, 0) > UPLOAD_LIMITS.maxTotalBytes) {
+    const msg = `Total ukuran dokumen maksimal ${formatFileSize(UPLOAD_LIMITS.maxTotalBytes)}.`;
+    throw new AppError(msg, 422, { attachments: msg });
+  }
+  return out;
+}
+
 export type SubmitResult = {
   id: string;
   orderNumber: string;
@@ -92,10 +147,12 @@ export async function submitOrder(form: FormData, opts: { isTest?: boolean } = {
   if (existing) return { ...existing, duplicate: true };
 
   const files = await prepareFiles(form.getAll("attachments"));
+  const hasStaged = form.has("uploads");
+  if (hasStaged && files.length > 0) throw new AppError("Data dokumen tidak valid.", 422);
 
   const orderId = randomUUID();
   let store: FileStorage | null = null;
-  if (files.length > 0) {
+  if (files.length > 0 || hasStaged) {
     try {
       store = storage();
     } catch (error) {
@@ -108,6 +165,8 @@ export async function submitOrder(form: FormData, opts: { isTest?: boolean } = {
       );
     }
   }
+  const staged = hasStaged ? await prepareStaged(form.get("uploads"), input.submissionKey, store!) : [];
+
   const uploaded: NewAttachment[] = [];
   const cleanup = async () => {
     if (store && uploaded.length > 0) {
@@ -120,6 +179,11 @@ export async function submitOrder(form: FormData, opts: { isTest?: boolean } = {
       const storagePath = buildStoragePath(orderId, randomUUID(), f.ext);
       await store!.put(storagePath, f.bytes, f.mimeType);
       uploaded.push({ fileName: f.fileName, storagePath, mimeType: f.mimeType, fileSize: f.bytes.byteLength });
+    }
+    for (const f of staged) {
+      const storagePath = buildStoragePath(orderId, randomUUID(), f.ext);
+      await store!.direct!.move(f.stagingPath, storagePath);
+      uploaded.push({ fileName: f.fileName, storagePath, mimeType: f.mimeType, fileSize: f.size });
     }
   } catch (error) {
     console.error("[submitOrder] storage", error);

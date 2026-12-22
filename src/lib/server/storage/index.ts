@@ -8,6 +8,19 @@ export interface FileStorage {
   put(path: string, data: Uint8Array, contentType: string): Promise<void>;
   get(path: string): Promise<ReadableStream<Uint8Array> | null>;
   remove(paths: string[]): Promise<void>;
+  /**
+   * Unggah langsung dari browser (melewati batas body 4,5 MB Vercel Functions). Opsional: hanya driver yang mendukungnya
+   * (Supabase). Tanpa ini, klien mengirim berkas lewat server seperti biasa.
+   */
+  readonly direct?: DirectUpload;
+}
+
+export interface DirectUpload {
+  /** URL PUT sekali-pakai (bertoken) untuk path yang DITENTUKAN SERVER. */
+  createUploadUrl(path: string): Promise<string>;
+  /** Ukuran total & `bytes` byte pertama objek, atau null bila objek tidak ada. */
+  inspect(path: string, bytes: number): Promise<{ size: number; head: Uint8Array } | null>;
+  move(from: string, to: string): Promise<void>;
 }
 
 let instance: FileStorage | undefined;
@@ -31,6 +44,11 @@ export function storage(): FileStorage {
   if (!cfg.ok) throw new StorageNotConfiguredError(cfg.problem);
   instance = cfg.driver === "supabase" ? new SupabaseStorage(cfg.url, cfg.key, cfg.bucket) : new LocalStorage(cfg.dir);
   return instance;
+}
+
+/** Path staging unggahan langsung: dikaitkan ke kunci pengajuan, dipindahkan ke orders/<id>/ saat order tersimpan. */
+export function buildStagingPath(submissionKey: string, fileId: string, ext: string) {
+  return `staging/${submissionKey}/${fileId}.${ext}`;
 }
 
 /** Path penyimpanan aman: hanya UUID + ekstensi yang sudah divalidasi — nama asli tidak dipakai. */

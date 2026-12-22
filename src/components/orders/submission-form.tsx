@@ -8,13 +8,14 @@ import { Alert } from "@/components/ui/alert";
 import { cn } from "@/components/ui/cn";
 import { Button } from "@/components/ui/button";
 import { SubmitConfirmDialog } from "@/components/orders/submit-confirm-dialog";
+import { ToastStack, useToasts } from "@/components/ui/toast";
 import { useTutorial } from "@/components/tutorial/tutorial-context";
 import { RichTextEditor, type RichTextChange } from "@/components/rich-text/rich-text-editor";
 import { Field, Input, Select } from "@/components/ui/form";
-import { UPLOAD_LIMITS } from "@/lib/config/app";
+import { INLINE_UPLOAD_MAX_BYTES, UPLOAD_LIMITS } from "@/lib/config/app";
 import { DESIGN_SIZE_PRESETS } from "@/lib/config/order-options";
 import { formatDate, formatDateTime, formatLongDate, toDateKey } from "@/lib/dates";
-import { ACCEPT_ATTRIBUTE, ALLOWED_EXTENSIONS_LABEL, checkFileBasics, formatFileSize } from "@/lib/files";
+import { ACCEPT_ATTRIBUTE, ALLOWED_EXTENSIONS_LABEL, ALLOWED_FILE_TYPES, checkFileBasics, formatFileSize, getExtension } from "@/lib/files";
 import { adoptAttempt, ATTEMPT_UNCERTAIN_MS, clearAttempt, fingerprintOf, loadAttempt } from "@/lib/client/submission-attempt";
 import { toFieldErrors, type FieldErrors } from "@/lib/validation/common";
 import { orderSubmissionSchema } from "@/lib/validation/order";
@@ -247,6 +248,76 @@ function send(form: FormData, onProgress: (p: number) => void, signal?: AbortSig
   });
 }
 
+/** Gagal di tahap unggah dokumen — formulir BELUM dikirim, jadi pengajuan pasti belum tersimpan. */
+class UploadProblem extends Error {
+  constructor(
+    message: string,
+    readonly fieldErrors?: FieldErrors,
+  ) {
+    super(message);
+  }
+}
+
+type PreparedUpload = { mode: "inline" } | { mode: "direct"; uploads: { path: string; url: string }[] };
+
+async function prepareUploads(submissionKey: string, files: File[], signal: AbortSignal): Promise<PreparedUpload> {
+  const res = await fetch("/api/public/orders/uploads", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ submissionKey, files: files.map((f) => ({ name: f.name, size: f.size })) }),
+    signal,
+  });
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new UploadProblem(
+      typeof body.error === "string" ? body.error : `Persiapan unggah dokumen gagal (HTTP ${res.status}).`,
+      body.fieldErrors && typeof body.fieldErrors === "object" ? (body.fieldErrors as FieldErrors) : undefined,
+    );
+  }
+  if (body.mode === "direct" && Array.isArray(body.uploads) && body.uploads.length === files.length) return body as PreparedUpload;
+  return { mode: "inline" };
+}
+
+/** PUT satu berkas ke URL unggah bertoken. Progres dilaporkan dalam byte. */
+function putFile(url: string, file: File, onLoaded: (bytes: number) => void, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", ALLOWED_FILE_TYPES[getExtension(file.name)] ?? "application/octet-stream");
+    xhr.upload.onprogress = (e) => onLoaded(e.loaded);
+    xhr.onload = () =>
+      xhr.status >= 200 && xhr.status < 300
+        ? (onLoaded(file.size), resolve())
+        : reject(new UploadProblem(`Dokumen "${file.name}" gagal diunggah (HTTP ${xhr.status}). Pengajuan belum tersimpan, silakan coba lagi.`));
+    xhr.onerror = () => reject(new Error("network"));
+    xhr.ontimeout = () => reject(new Error("timeout"));
+    xhr.onabort = () => reject(new Error("aborted"));
+    xhr.timeout = 10 * 60_000;
+    signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(file);
+  });
+}
+
+/** Unggah semua berkas sekaligus; progres gabungan 0–100 berdasarkan byte. */
+async function uploadAll(targets: { path: string; url: string }[], files: File[], onProgress: (p: number) => void, signal: AbortSignal) {
+  const total = files.reduce((s, f) => s + f.size, 0) || 1;
+  const loaded = files.map(() => 0);
+  await Promise.all(
+    files.map((file, i) =>
+      putFile(
+        targets[i].url,
+        file,
+        (bytes) => {
+          loaded[i] = bytes;
+          onProgress(Math.min(100, Math.round((loaded.reduce((s, b) => s + b, 0) / total) * 100)));
+        },
+        signal,
+      ),
+    ),
+  );
+  return files.map((file, i) => ({ path: targets[i].path, name: file.name }));
+}
+
 /** Catat waktu kemajuan terakhir (di luar komponen: pembacaan jam bukan bagian dari render). */
 function markProgress(ref: { current: number }) {
   ref.current = Date.now();
@@ -322,6 +393,7 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
   const [demoCursor, setDemoCursor] = useState<{ x: number; y: number; clicking: boolean } | null>(null); // kursor simulasi murni visual (fixed, pointer-events-none)
   const inFlight = useRef(false); // guard sinkron: klik berulang tidak memulai pengiriman kedua
   const abortRef = useRef<AbortController | null>(null); // membatalkan permintaan yang macet (tombol "Batalkan & periksa status")
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts(); // notifikasi dokumen ditolak + alternatif kirim
   const progressAt = useRef(0); // kapan terakhir ada kemajuan unggah (deteksi macet)
   const [slow, setSlow] = useState(false); // pengiriman tanpa kemajuan > STALL_MS
   // Kategori = tim. Jenis pekerjaan & tim penanggung jawab mengikuti kategori; server menetapkan seluruh anggota tim.
@@ -538,26 +610,60 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tourSimulation, tourStepIndex, activeTutorial, step]);
 
+  /** Bawa pemohon ke kolom URL Google Drive — jalur kirim file yang tidak dibatasi ukuran. */
+  function goToDriveField() {
+    const input = document.getElementById("driveUrl");
+    input?.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => input?.focus({ preventScroll: true }), 350);
+  }
+
+  /** Toast saat dokumen ditolak, lengkap dengan alternatif pengiriman. */
+  function toastFileProblem(message: string, reason: "size" | "format" | "count") {
+    pushToast({
+      title: reason === "format" ? "Format file tidak didukung" : reason === "count" ? "Terlalu banyak dokumen" : "Ukuran file terlalu besar",
+      message,
+      tips:
+        reason === "format"
+          ? [`Format yang diterima: ${ALLOWED_EXTENSIONS_LABEL}.`, "Ekspor/simpan ulang ke PDF, atau taruh file aslinya di Google Drive."]
+          : [
+              `Batas ${formatFileSize(UPLOAD_LIMITS.maxFileSizeBytes)}/file, total ${formatFileSize(UPLOAD_LIMITS.maxTotalBytes)}, maks. ${UPLOAD_LIMITS.maxFiles} file.`,
+              "Unggah ke Google Drive lalu tempel tautannya (tanpa batas ukuran).",
+              "Atau kecilkan dulu: kompres PDF, ubah foto ke JPG, atau gabungkan jadi satu PDF.",
+            ],
+      action: { label: "Pakai link Google Drive", onClick: goToDriveField },
+    });
+  }
+
   function addFiles(list: FileList | null) {
     if (!list) return;
     const incoming = Array.from(list);
     const next = [...files];
     let err: string | null = null;
+    const rejected: { name: string; reason: "size" | "format" }[] = [];
     for (const f of incoming) {
       const problem = checkFileBasics(f);
       if (problem) {
         err = problem;
+        rejected.push({ name: f.name, reason: ALLOWED_FILE_TYPES[getExtension(f.name)] ? "size" : "format" });
         continue;
       }
       if (next.some((x) => x.name === f.name && x.size === f.size)) continue;
       next.push(f);
     }
+    if (rejected.length === 1) toastFileProblem(err!, rejected[0].reason);
+    else if (rejected.length > 1)
+      toastFileProblem(
+        `${rejected.length} file tidak dapat dilampirkan: ${rejected.map((r) => r.name).join(", ")}.`,
+        rejected.every((r) => r.reason === "format") ? "format" : "size",
+      );
     if (next.length > UPLOAD_LIMITS.maxFiles) {
       err = `Maksimal ${UPLOAD_LIMITS.maxFiles} dokumen.`;
       next.length = UPLOAD_LIMITS.maxFiles;
+      toastFileProblem(`Maksimal ${UPLOAD_LIMITS.maxFiles} dokumen per pengajuan; sisanya tidak dilampirkan.`, "count");
     }
     if (next.reduce((s, f) => s + f.size, 0) > UPLOAD_LIMITS.maxTotalBytes) {
       err = `Total ukuran dokumen maksimal ${formatFileSize(UPLOAD_LIMITS.maxTotalBytes)}.`;
+      toastFileProblem(`Total dokumen melebihi ${formatFileSize(UPLOAD_LIMITS.maxTotalBytes)}, jadi file baru tidak ditambahkan.`, "size");
       return setErrors((e) => ({ ...e, attachments: err! }));
     }
     setFiles(next);
@@ -620,6 +726,7 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
     const form = formRef.current;
     if (!form) return;
     inFlight.current = true;
+    let stage: "upload" | "send" = "upload";
     try {
       const data = collect(form); // validasi ulang saat kirim
       if (!data) {
@@ -643,11 +750,35 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
       const abort = new AbortController();
       abortRef.current = abort;
       setPhase({ kind: "sending", progress: 0 });
+      // Tahap 1 (bila ada dokumen): unggah langsung ke penyimpanan → 0–95%. Tahap 2: kirim formulir (kecil) → 95–100%.
+      let sendFrom = 0;
+      if (files.length > 0) {
+        const prep = await prepareUploads(attempt.key, files, abort.signal);
+        if (prep.mode === "direct") {
+          const uploads = await uploadAll(
+            prep.uploads,
+            files,
+            (p) => {
+              markProgress(progressAt);
+              setPhase({ kind: "sending", progress: Math.round(p * 0.95) });
+            },
+            abort.signal,
+          );
+          data.body.delete("attachments");
+          data.body.set("uploads", JSON.stringify(uploads));
+          sendFrom = 95;
+        } else if (files.reduce((s, f) => s + f.size, 0) > INLINE_UPLOAD_MAX_BYTES) {
+          throw new UploadProblem(
+            `Total dokumen terlalu besar untuk dikirim sekaligus (maks. ${formatFileSize(INLINE_UPLOAD_MAX_BYTES)}). Kecilkan ukuran file, atau kirim tanpa dokumen dan cantumkan tautan Google Drive.`,
+          );
+        }
+      }
+      stage = "send";
       const res = await send(
         data.body,
         (p) => {
           markProgress(progressAt);
-          setPhase({ kind: "sending", progress: p });
+          setPhase({ kind: "sending", progress: Math.round(sendFrom + (p * (100 - sendFrom)) / 100) });
         },
         abort.signal,
       );
@@ -670,6 +801,9 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
         return;
       }
       if (res.body.fieldErrors && typeof res.body.fieldErrors === "object") setErrors(res.body.fieldErrors as FieldErrors);
+      const attachmentError = (res.body.fieldErrors as FieldErrors | undefined)?.attachments;
+      if (attachmentError) toastFileProblem(attachmentError, /format|tidak sesuai/i.test(attachmentError) ? "format" : "size");
+      else if (res.status === 413) toastFileProblem("Kiriman ditolak server karena terlalu besar.", "size");
       // 4xx (validasi, batas): pasti BELUM tersimpan — catatan upaya dibuang. 5xx (termasuk batas waktu platform
       // 502/503/504) bisa terjadi SETELAH data masuk: catatan dipertahankan dan pemohon diminta memeriksa status.
       const uncertain = res.status >= 500;
@@ -678,14 +812,35 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
         kind: "error",
         title: uncertain ? "Pengajuan belum dapat dipastikan tersimpan" : undefined,
         message:
-          (typeof res.body.error === "string" ? res.body.error : `Pengajuan gagal (HTTP ${res.status}).`) +
+          (typeof res.body.error === "string"
+            ? res.body.error
+            : res.status === 413
+              ? "Ukuran kiriman terlalu besar. Kecilkan ukuran dokumen, atau kirim tanpa dokumen dan cantumkan tautan Google Drive."
+              : `Pengajuan gagal (HTTP ${res.status}).`) +
           (uncertain ? " Periksa status sebelum mengirim ulang agar tidak tercatat dua kali." : ""),
         canCheck: uncertain,
       });
       form.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (error) {
-      // Koneksi terputus, waktu habis, atau dibatalkan pemohon: commit mungkin sudah terjadi. Jangan klaim "belum tersimpan".
       setConfirmOpen(false);
+      if (stage === "upload") {
+        // Formulir belum dikirim sama sekali → pengajuan PASTI belum tersimpan; aman dikirim ulang.
+        clearAttempt();
+        if (error instanceof UploadProblem && error.fieldErrors) setErrors(error.fieldErrors);
+        if (error instanceof UploadProblem && error.fieldErrors?.attachments) toastFileProblem(error.fieldErrors.attachments, /format|tidak sesuai/i.test(error.fieldErrors.attachments) ? "format" : "size");
+        const aborted = error instanceof Error && (error.message === "aborted" || error.name === "AbortError");
+        setPhase({
+          kind: "error",
+          message: aborted
+            ? "Pengiriman dibatalkan. Pengajuan belum tersimpan."
+            : error instanceof UploadProblem
+              ? error.message
+              : "Dokumen gagal diunggah karena koneksi terputus atau terlalu lambat. Pengajuan belum tersimpan, silakan coba lagi.",
+        });
+        formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
+      // Koneksi terputus, waktu habis, atau dibatalkan pemohon: commit mungkin sudah terjadi. Jangan klaim "belum tersimpan".
       setPhase({ kind: "unknown" });
       formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       if (error instanceof Error && error.message === "aborted") void checkSubmissionStatus();
@@ -1399,6 +1554,7 @@ export function SubmissionForm({ brands, orderTypes, priorities, defaultPriority
         </div>
       </aside>
 
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
       <SubmitConfirmDialog open={confirmOpen} busy={sending} slow={slow} onCancel={() => setConfirmOpen(false)} onConfirm={confirmSubmit} onAbort={() => abortRef.current?.abort()} />
     </form>
   );

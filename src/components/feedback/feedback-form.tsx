@@ -5,8 +5,9 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
-import { UPLOAD_LIMITS } from "@/lib/config/app";
-import { ACCEPT_ATTRIBUTE, checkFileBasics, formatFileSize } from "@/lib/files";
+import { ToastStack, useToasts } from "@/components/ui/toast";
+import { INLINE_UPLOAD_MAX_BYTES, UPLOAD_LIMITS } from "@/lib/config/app";
+import { ACCEPT_ATTRIBUTE, ALLOWED_EXTENSIONS_LABEL, ALLOWED_FILE_TYPES, checkFileBasics, formatFileSize, getExtension } from "@/lib/files";
 import {
   FEEDBACK_IMPACT_LABEL,
   FEEDBACK_IMPACTS,
@@ -59,6 +60,31 @@ export function FeedbackForm({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [ticketNumber, setTicketNumber] = useState<string | null>(null);
 
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts();
+
+  /** Toast saat lampiran ditolak + alternatif: tempel tautan file di kolom detail. */
+  function toastFileProblem(message: string, format: boolean) {
+    pushToast({
+      title: format ? "Format file tidak didukung" : "Ukuran lampiran terlalu besar",
+      message,
+      tips: format
+        ? [`Format yang diterima: ${ALLOWED_EXTENSIONS_LABEL}.`, "Atau unggah ke Google Drive lalu tempel tautannya di kolom detail."]
+        : [
+            `Batas total ${formatFileSize(INLINE_UPLOAD_MAX_BYTES)}, maks. ${UPLOAD_LIMITS.maxFiles} file.`,
+            "Unggah ke Google Drive lalu tempel tautannya di kolom detail.",
+            "Atau kecilkan dulu: pakai screenshot/JPG, atau kompres PDF.",
+          ],
+      action: {
+        label: "Tulis tautan di detail",
+        onClick: () => {
+          const el = formRef.current?.querySelector<HTMLTextAreaElement>('textarea[name="detail"]');
+          el?.scrollIntoView({ behavior: "smooth", block: "center" });
+          window.setTimeout(() => el?.focus({ preventScroll: true }), 350);
+        },
+      },
+    });
+  }
+
   function addFiles(list: FileList | null) {
     if (!list) return;
     setFileError(null);
@@ -66,11 +92,19 @@ export function FeedbackForm({
     for (const f of Array.from(list)) {
       if (next.length >= UPLOAD_LIMITS.maxFiles) {
         setFileError(`Maksimal ${UPLOAD_LIMITS.maxFiles} lampiran.`);
+        toastFileProblem(`Maksimal ${UPLOAD_LIMITS.maxFiles} lampiran per laporan.`, false);
         break;
       }
       const basic = checkFileBasics({ name: f.name, size: f.size });
       if (basic) {
         setFileError(basic);
+        toastFileProblem(basic, !ALLOWED_FILE_TYPES[getExtension(f.name)]);
+        continue;
+      }
+      if (next.reduce((s, x) => s + x.size, 0) + f.size > INLINE_UPLOAD_MAX_BYTES) {
+        const msg = `"${f.name}" tidak dilampirkan: total lampiran maksimal ${formatFileSize(INLINE_UPLOAD_MAX_BYTES)}.`;
+        setFileError(msg);
+        toastFileProblem(msg, false);
         continue;
       }
       next.push(f);
@@ -91,7 +125,12 @@ export function FeedbackForm({
       const res = await fetch("/api/public/feedback", { method: "POST", headers: { "X-DTIC-Request": "1" }, body: fd });
       const body = (await res.json().catch(() => ({}))) as { ticketNumber?: string; error?: string; fieldErrors?: FieldErrors };
       if (!res.ok) {
-        setError(body.error ?? "Laporan belum tersimpan. Coba lagi.");
+        setError(
+          body.error ??
+            (res.status === 413
+              ? `Ukuran lampiran terlalu besar (maks. ${formatFileSize(INLINE_UPLOAD_MAX_BYTES)} total). Kecilkan file lalu coba lagi.`
+              : "Laporan belum tersimpan. Coba lagi."),
+        );
         if (body.fieldErrors) setFieldErrors(body.fieldErrors);
         return;
       }
@@ -175,7 +214,7 @@ export function FeedbackForm({
           <span className="mb-1.5 block text-sm font-medium text-ink">Lampiran (opsional)</span>
           <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-line-strong px-3 py-2.5 text-[13px] text-ink-2 hover:border-accent">
             <Paperclip className="size-4" aria-hidden="true" />
-            Pilih screenshot atau file pendukung (maks. {UPLOAD_LIMITS.maxFiles}, {formatFileSize(UPLOAD_LIMITS.maxFileSizeBytes)}/file)
+            Pilih screenshot atau file pendukung (maks. {UPLOAD_LIMITS.maxFiles} file, total {formatFileSize(INLINE_UPLOAD_MAX_BYTES)})
             <input type="file" multiple accept={ACCEPT_ATTRIBUTE} className="sr-only" disabled={busy} onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
           </label>
           {fileError && <p className="mt-1.5 text-[12.5px] text-bad">{fileError}</p>}
@@ -201,6 +240,7 @@ export function FeedbackForm({
 
         <Button data-tour="bantuan-kirim" type="submit" loading={busy} className="bg-navy hover:bg-navy/90">{busy ? "Mengirim…" : "Kirim Laporan"}</Button>
       </div>
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </form>
   );
 }
